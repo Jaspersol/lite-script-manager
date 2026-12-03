@@ -87,6 +87,11 @@ pub fn open(data_dir: &Path) -> Result<Connection, String> {
              updated_at INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_schedules_next ON schedules(enabled, next_run_at);
+         CREATE TABLE IF NOT EXISTS schedule_pending (
+             schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+             due_at INTEGER NOT NULL,
+             PRIMARY KEY (schedule_id, due_at)
+         );
          CREATE TABLE IF NOT EXISTS triggers (
              id TEXT PRIMARY KEY,
              name TEXT NOT NULL,
@@ -139,6 +144,7 @@ pub fn open(data_dir: &Path) -> Result<Connection, String> {
     ] {
         add_column_if_missing(&conn, "runs", column, definition)?;
     }
+    add_column_if_missing(&conn, "schedules", "failure_count", "INTEGER NOT NULL DEFAULT 0")?;
 
     // Runs still open at startup died with the previous session (their Job
     // Object closed with the process). That is an interruption, not a script failure.
@@ -147,6 +153,9 @@ pub fn open(data_dir: &Path) -> Result<Connection, String> {
          WHERE status IN ('running','stopping','starting','queued')",
         params![now_ms()],
     );
+    // The in-memory dispatch queue does not survive a restart. Restore a
+    // pending retry instead of leaving a placeholder marked as running forever.
+    recover_queued_schedules(&conn, now_ms())?;
     // Older builds stored Windows exit codes as signed i32, so codes above
     // i32::MAX (e.g. 0xC0000005) were persisted as negative numbers. Reinterpret
     // those bits as unsigned; rows that are already positive are untouched.
@@ -156,6 +165,16 @@ pub fn open(data_dir: &Path) -> Result<Connection, String> {
     );
     set_setting(&conn, "app_version", env!("CARGO_PKG_VERSION"))?;
     Ok(conn)
+}
+
+fn recover_queued_schedules(conn: &Connection, now: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE schedules SET last_status='queued', last_error='应用重启后等待重新执行',
+             last_run_id=NULL, next_run_at=?1, updated_at=?1
+         WHERE last_status='running' AND last_run_id LIKE 'queued-%'",
+        params![now],
+    ).map_err(|e| format!("恢复排队计划失败: {e}"))?;
+    Ok(())
 }
 
 fn add_column_if_missing(
@@ -469,28 +488,32 @@ pub fn finish_run(
     cpu_time_ms: Option<i64>,
     log_bytes: Option<i64>,
 ) -> Result<(), String> {
-    conn.execute(
-        "UPDATE runs SET status=?2, ended_at=?3, exit_code=?4, error=?5, stop_reason=?6,
+    let changed = conn
+        .execute(
+            "UPDATE runs SET status=?2, ended_at=?3, exit_code=?4, error=?5, stop_reason=?6,
                          peak_memory_bytes=?7, cpu_time_ms=?8, log_bytes=?9 WHERE id=?1",
-        params![
-            run_id,
-            status,
-            now_ms(),
-            exit_code,
-            error,
-            stop_reason,
-            peak_memory_bytes,
-            cpu_time_ms,
-            log_bytes
-        ],
-    )
-    .map_err(|e| format!("数据库操作失败: {e}"))?;
+            params![
+                run_id,
+                status,
+                now_ms(),
+                exit_code,
+                error,
+                stop_reason,
+                peak_memory_bytes,
+                cpu_time_ms,
+                log_bytes
+            ],
+        )
+        .map_err(|e| format!("数据库操作失败: {e}"))?;
+    if changed != 1 {
+        return Err(format!("运行记录不存在: {run_id}"));
+    }
     Ok(())
 }
 
 pub fn get_run_log_path(conn: &Connection, run_id: &str) -> Result<Option<String>, String> {
     conn.query_row(
-        "SELECT log_path FROM runs WHERE id=?1",
+        "SELECT log_path FROM runs WHERE id=?1 AND log_path IS NOT NULL",
         params![run_id],
         |row| row.get(0),
     )
@@ -563,9 +586,15 @@ pub fn get_run(conn: &Connection, run_id: &str) -> Result<Option<RunRecord>, Str
 
 pub fn clear_runs(conn: &Connection, before_ms: Option<i64>) -> Result<usize, String> {
     let changed = if let Some(before) = before_ms {
-        conn.execute("DELETE FROM runs WHERE started_at < ?1", params![before])
+        conn.execute(
+            "DELETE FROM runs WHERE status IN ('exited', 'failed', 'stopped') AND started_at < ?1",
+            params![before],
+        )
     } else {
-        conn.execute("DELETE FROM runs", [])
+        conn.execute(
+            "DELETE FROM runs WHERE status IN ('exited', 'failed', 'stopped')",
+            [],
+        )
     }
     .map_err(|e| format!("数据库操作失败: {e}"))?;
     Ok(changed)
@@ -648,10 +677,17 @@ pub fn update_schedule(
     edit: &ScheduleEdit,
     next_run_at: Option<i64>,
 ) -> Result<(), String> {
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| format!("更新计划事务失败: {e}"))?;
+    tx.execute("DELETE FROM schedule_pending WHERE schedule_id=?1", params![id])
+        .map_err(|e| format!("清理等待计划失败: {e}"))?;
+    let affected = tx.execute(
         "UPDATE schedules SET name=?2, script_id=?3, kind=?4, expression=?5, timezone=?6,
             enabled=?7, overlap_policy=?8, catch_up=?9, timeout_sec=?10, success_codes=?11,
-            restart_delay_sec=?12, max_restarts=?13, backoff=?14, next_run_at=?15, updated_at=?16
+            restart_delay_sec=?12, max_restarts=?13, backoff=?14, next_run_at=?15, updated_at=?16,
+            last_status=CASE WHEN last_status IN ('queued','running') OR last_run_id LIKE 'queued-%' THEN NULL ELSE last_status END,
+            last_error=CASE WHEN last_status IN ('queued','running') OR last_run_id LIKE 'queued-%' THEN NULL ELSE last_error END,
+            last_run_id=CASE WHEN last_status IN ('queued','running') OR last_run_id LIKE 'queued-%' THEN NULL ELSE last_run_id END
+            ,failure_count=0
          WHERE id=?1",
         params![
             id,
@@ -673,6 +709,32 @@ pub fn update_schedule(
         ],
     )
     .map_err(|e| format!("更新计划失败: {e}"))?;
+    if affected == 0 { return Err("计划不存在".into()); }
+    tx.commit().map_err(|e| format!("更新计划事务失败: {e}"))?;
+    Ok(())
+}
+
+pub fn add_pending_schedule(conn: &Connection, id: &str, due_at: i64) -> Result<(), String> {
+    conn.execute("INSERT OR IGNORE INTO schedule_pending(schedule_id,due_at) VALUES (?1,?2)", params![id, due_at])
+        .map_err(|e| format!("保存等待计划失败: {e}"))?;
+    Ok(())
+}
+
+pub fn pending_schedule(conn: &Connection, id: &str) -> Result<Option<i64>, String> {
+    conn.query_row("SELECT MIN(due_at) FROM schedule_pending WHERE schedule_id=?1", params![id], |row| row.get(0))
+        .map_err(|e| format!("读取等待计划失败: {e}"))
+}
+
+pub fn schedule_queue_claim_valid(conn: &Connection, id: &str, queued_id: &str, manual: bool) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schedules WHERE id=?1 AND (enabled=1 OR ?3) AND last_run_id=?2)",
+        params![id, queued_id, manual], |row| row.get(0),
+    ).map_err(|e| format!("检查计划排队状态失败: {e}"))
+}
+
+pub fn remove_pending_schedule(conn: &Connection, id: &str, due_at: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM schedule_pending WHERE schedule_id=?1 AND due_at=?2", params![id, due_at])
+        .map_err(|e| format!("更新等待计划失败: {e}"))?;
     Ok(())
 }
 
@@ -721,6 +783,49 @@ pub fn mark_schedule_result(
         params![id, status, error, now_ms()],
     )
     .map_err(|e| format!("数据库操作失败: {e}"))?;
+    Ok(())
+}
+
+pub fn schedule_failure_count(conn: &Connection, id: &str) -> Result<i64, String> {
+    conn.query_row("SELECT failure_count FROM schedules WHERE id=?1", params![id], |row| row.get(0))
+        .map_err(|e| format!("读取计划失败计数失败: {e}"))
+}
+
+pub fn record_loop_start_failure(conn: &Connection, id: &str, error: &str, next: Option<i64>, failures: i64, exhausted: bool) -> Result<(), String> {
+    conn.execute(
+        "UPDATE schedules SET last_status='failed', last_error=?2, last_run_id=NULL,
+         next_run_at=?3, failure_count=?4, enabled=CASE WHEN ?5 THEN 0 ELSE enabled END, updated_at=?6 WHERE id=?1",
+        params![id, error, next, failures, exhausted, now_ms()],
+    ).map_err(|e| format!("保存循环启动失败状态失败: {e}"))?;
+    Ok(())
+}
+
+pub fn finish_schedule_run(conn: &Connection, id: &str, run_id: &str, status: &str, error: Option<&str>, next: Option<i64>, disable: bool, failures: i64) -> Result<bool, String> {
+    let changed = conn.execute(
+        "UPDATE schedules SET last_status=?3, last_error=?4, next_run_at=?5,
+         enabled=CASE WHEN ?6 THEN 0 ELSE enabled END, failure_count=?7, updated_at=?8
+         WHERE id=?1 AND last_run_id=?2 AND last_status='running'",
+        params![id, run_id, status, error, next, disable, failures, now_ms()],
+    ).map_err(|e| format!("保存计划结果失败: {e}"))?;
+    Ok(changed == 1)
+}
+
+pub fn finish_non_loop_schedule(conn: &Connection, id: &str, run_id: &str, status: &str, disable: bool) -> Result<bool, String> {
+    let changed = conn.execute(
+        "UPDATE schedules SET last_status=?3, last_error=NULL,
+         enabled=CASE WHEN ?4 THEN 0 ELSE enabled END, updated_at=?5
+         WHERE id=?1 AND last_run_id=?2 AND last_status='running'",
+        params![id, run_id, status, disable, now_ms()],
+    ).map_err(|e| format!("保存计划结果失败: {e}"))?;
+    Ok(changed == 1)
+}
+
+pub fn mark_schedule_waiting(conn: &Connection, id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE schedules SET last_status='queued', last_error='等待现有实例结束',
+            last_run_id=NULL, updated_at=?2 WHERE id=?1",
+        params![id, now_ms()],
+    ).map_err(|e| format!("保存等待状态失败: {e}"))?;
     Ok(())
 }
 
@@ -838,11 +943,12 @@ pub fn update_trigger(conn: &Connection, id: &str, edit: &TriggerEdit) -> Result
 }
 
 pub fn set_trigger_enabled(conn: &Connection, id: &str, enabled: bool) -> Result<(), String> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE triggers SET enabled=?2, updated_at=?3 WHERE id=?1",
         params![id, if enabled { 1 } else { 0 }, now_ms()],
     )
     .map_err(|e| format!("数据库操作失败: {e}"))?;
+    if changed == 0 { return Err("目标触发器不存在".into()); }
     Ok(())
 }
 
@@ -864,16 +970,19 @@ pub fn record_trigger_event(
     event: &str,
     result: &str,
 ) -> Result<(), String> {
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| format!("记录触发器事务失败: {e}"))?;
+    tx.execute(
         "INSERT INTO trigger_events (id, trigger_id, fired_at, event, result) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![id, trigger_id, now_ms(), event, result],
     )
     .map_err(|e| format!("数据库操作失败: {e}"))?;
-    conn.execute(
+    let changed = tx.execute(
         "UPDATE triggers SET last_triggered_at=?2, last_result=?3, updated_at=?2 WHERE id=?1",
         params![trigger_id, now_ms(), result],
     )
     .map_err(|e| format!("数据库操作失败: {e}"))?;
+    if changed == 0 { return Err("触发器不存在，无法保存触发记录".into()); }
+    tx.commit().map_err(|e| format!("记录触发器事务失败: {e}"))?;
     Ok(())
 }
 
@@ -934,6 +1043,138 @@ pub fn get_settings(conn: &Connection) -> Result<HashMap<String, String>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_log_path_returns_none_instead_of_a_type_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE runs (id TEXT PRIMARY KEY, log_path TEXT); INSERT INTO runs VALUES ('missing', NULL), ('present', 'run.log');").unwrap();
+        assert_eq!(get_run_log_path(&conn, "missing").unwrap(), None);
+        assert_eq!(get_run_log_path(&conn, "present").unwrap().as_deref(), Some("run.log"));
+        assert_eq!(get_run_log_path(&conn, "unknown").unwrap(), None);
+    }
+
+    #[test]
+    fn restart_recovers_only_unstarted_queue_placeholders() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE schedules (id TEXT, last_status TEXT, last_error TEXT, last_run_id TEXT, next_run_at INTEGER, updated_at INTEGER);
+            INSERT INTO schedules VALUES ('queued', 'running', NULL, 'queued-123', NULL, 0),
+              ('real', 'running', NULL, 'real-run', NULL, 0),
+              ('finished', 'exited', NULL, 'queued-old', NULL, 0);").unwrap();
+        recover_queued_schedules(&conn, 1234).unwrap();
+        let queued: (String, Option<String>, i64) = conn.query_row("SELECT last_status, last_run_id, next_run_at FROM schedules WHERE id='queued'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap();
+        assert_eq!(queued, ("queued".into(), None, 1234));
+        let unchanged: i64 = conn.query_row("SELECT COUNT(*) FROM schedules WHERE id != 'queued' AND updated_at=0", [], |row| row.get(0)).unwrap();
+        assert_eq!(unchanged, 2);
+    }
+
+    #[test]
+    fn pending_occurrences_survive_reopening_database() {
+        let dir = std::env::temp_dir().join(format!("lsm-pending-{}", uuid::Uuid::new_v4()));
+        {
+            let conn = open(&dir).unwrap();
+            conn.execute("INSERT INTO schedules (id,name,script_id,kind,expression,created_at,updated_at) VALUES ('s','s','script','interval','3s',0,0)", []).unwrap();
+            for due in [1000, 4000, 7000] { add_pending_schedule(&conn, "s", due).unwrap(); }
+        }
+        {
+            let conn = open(&dir).unwrap();
+            assert_eq!(pending_schedule(&conn, "s").unwrap(), Some(1000));
+            remove_pending_schedule(&conn, "s", 1000).unwrap();
+            assert_eq!(pending_schedule(&conn, "s").unwrap(), Some(4000));
+            delete_schedule(&conn, "s").unwrap();
+            assert_eq!(pending_schedule(&conn, "s").unwrap(), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loop_failure_count_and_result_are_atomic_and_persistent() {
+        let dir = std::env::temp_dir().join(format!("lsm-loop-{}", uuid::Uuid::new_v4()));
+        {
+            let conn = open(&dir).unwrap();
+            conn.execute("INSERT INTO schedules (id,name,script_id,kind,expression,created_at,updated_at,last_status,last_run_id) VALUES ('s','s','x','loop','1s',0,0,'running','r1')", []).unwrap();
+            assert!(finish_schedule_run(&conn, "s", "r1", "failed", None, Some(1234), false, 1).unwrap());
+            assert!(!finish_schedule_run(&conn, "s", "r1", "failed", None, Some(9999), false, 2).unwrap());
+            record_loop_start_failure(&conn, "s", "spawn failed", Some(2345), 2, false).unwrap();
+        }
+        {
+            let conn = open(&dir).unwrap();
+            assert_eq!(schedule_failure_count(&conn, "s").unwrap(), 2);
+            assert_eq!(get_schedule(&conn, "s").unwrap().unwrap().next_run_at, Some(2345));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_shot_finishes_and_disables_atomically_once() {
+        let dir = std::env::temp_dir().join(format!("lsm-once-{}", uuid::Uuid::new_v4()));
+        {
+            let conn = open(&dir).unwrap();
+            conn.execute("INSERT INTO schedules (id,name,script_id,kind,expression,created_at,updated_at,last_status,last_run_id) VALUES ('s','s','x','once','1',0,0,'running','r1')", []).unwrap();
+            assert!(!finish_non_loop_schedule(&conn, "s", "old", "exited", true).unwrap());
+            assert!(finish_non_loop_schedule(&conn, "s", "r1", "exited", true).unwrap());
+            assert!(!finish_non_loop_schedule(&conn, "s", "r1", "failed", true).unwrap());
+        }
+        {
+            let conn = open(&dir).unwrap();
+            let schedule = get_schedule(&conn, "s").unwrap().unwrap();
+            assert!(!schedule.enabled);
+            assert_eq!(schedule.last_status.as_deref(), Some("exited"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trigger_record_rolls_back_when_trigger_is_missing() {
+        let dir = std::env::temp_dir().join(format!("lsm-trigger-{}", uuid::Uuid::new_v4()));
+        let conn = open(&dir).unwrap();
+        assert!(set_trigger_enabled(&conn, "missing", true).is_err());
+        assert!(record_trigger_event(&conn, "event", "missing", "manual", "failed").is_err());
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM trigger_events", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_history_preserves_active_runs_and_their_final_results() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER, exit_code INTEGER, error TEXT, stop_reason TEXT, peak_memory_bytes INTEGER, cpu_time_ms INTEGER, log_bytes INTEGER, log_path TEXT);\
+            INSERT INTO runs (id, status, started_at, log_path) VALUES ('active', 'running', 1, 'active.log'), ('old', 'exited', 1, 'old.log'), ('new', 'failed', 10, 'new.log');").unwrap();
+        assert_eq!(clear_runs(&conn, Some(5)).unwrap(), 1);
+        assert_eq!(clear_runs(&conn, None).unwrap(), 1);
+        let path: String = conn
+            .query_row("SELECT log_path FROM runs WHERE id='active'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(path, "active.log");
+        finish_run(
+            &conn,
+            "active",
+            "exited",
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            Some(42),
+        )
+        .unwrap();
+        let result: (String, Option<u32>, Option<i64>) = conn
+            .query_row(
+                "SELECT status, exit_code, log_bytes FROM runs WHERE id='active'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(result, ("exited".into(), Some(0), Some(42)));
+        assert!(
+            finish_run(
+                &conn, "missing", "exited", None, None, None, None, None, None
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn single_row_queries_and_schedule_update() {
@@ -997,6 +1238,35 @@ mod tests {
             updated_at: now,
         };
         insert_schedule(&conn, &schedule).expect("insert schedule");
+        mark_schedule_started(&conn, "schedule-1", "queued-old", now, Some(1)).unwrap();
+        assert!(schedule_queue_claim_valid(&conn, "schedule-1", "queued-old", false).unwrap());
+        set_schedule_enabled(&conn, "schedule-1", false).unwrap();
+        assert!(!schedule_queue_claim_valid(&conn, "schedule-1", "queued-old", false).unwrap());
+        assert!(schedule_queue_claim_valid(&conn, "schedule-1", "queued-old", true).unwrap());
+        set_schedule_enabled(&conn, "schedule-1", true).unwrap();
+        mark_schedule_started(&conn, "schedule-1", "old-run", now, Some(1)).unwrap();
+        for due in [10, 20, 30] { add_pending_schedule(&conn, "schedule-1", due).unwrap(); }
+        add_pending_schedule(&conn, "schedule-1", 20).unwrap();
+        assert_eq!(pending_schedule(&conn, "schedule-1").unwrap(), Some(10));
+        remove_pending_schedule(&conn, "schedule-1", 10).unwrap();
+        assert_eq!(pending_schedule(&conn, "schedule-1").unwrap(), Some(20));
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            remove_pending_schedule(&tx, "schedule-1", 20).unwrap();
+            insert_run(&tx, "pending-run", "script-1", None, now, "test.log", "schedule", Some("schedule-1"), None).unwrap();
+            // A failed launch transaction must leave the occurrence available.
+            tx.rollback().unwrap();
+        }
+        assert_eq!(pending_schedule(&conn, "schedule-1").unwrap(), Some(20));
+        assert!(get_run(&conn, "pending-run").unwrap().is_none());
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            remove_pending_schedule(&tx, "schedule-1", 20).unwrap();
+            insert_run(&tx, "pending-run", "script-1", None, now, "test.log", "schedule", Some("schedule-1"), None).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(pending_schedule(&conn, "schedule-1").unwrap(), Some(30));
+        assert!(get_run(&conn, "pending-run").unwrap().is_some());
         let edit = ScheduleEdit {
             name: "updated".into(),
             script_id: "script-1".into(),
@@ -1013,6 +1283,12 @@ mod tests {
             backoff: false,
         };
         update_schedule(&conn, "schedule-1", &edit, Some(12_345)).expect("update schedule");
+        assert!(!schedule_queue_claim_valid(&conn, "schedule-1", "queued-old", true).unwrap());
+        assert_eq!(pending_schedule(&conn, "schedule-1").unwrap(), None);
+        let updated = get_schedule(&conn, "schedule-1").unwrap().unwrap();
+        assert_eq!(updated.last_run_id, None);
+        assert_eq!(updated.last_status, None);
+        assert_eq!(updated.next_run_at, Some(12_345));
         let loaded = get_schedule(&conn, "schedule-1")
             .expect("get schedule")
             .expect("schedule present");

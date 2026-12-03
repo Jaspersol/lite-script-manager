@@ -1,4 +1,6 @@
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Local, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc,
+};
 use chrono_tz::Tz;
 use std::str::FromStr;
 
@@ -180,8 +182,34 @@ fn next_in_zone<TzImpl: TimeZone>(
     after: DateTime<Utc>,
     zone: &TzImpl,
 ) -> Result<i64, String> {
-    let mut local = after.with_timezone(zone).naive_local();
-    local += chrono::Duration::seconds(1);
+    let local = after.with_timezone(zone).naive_local();
+    let normal = search_in_zone(spec, after, zone, local + chrono::Duration::seconds(1))?;
+    // A backward offset transition can make an earlier wall-clock time occur
+    // again after `after`. Search that repeated interval as well.
+    let before_offset = (after - chrono::Duration::hours(24))
+        .with_timezone(zone)
+        .offset()
+        .fix()
+        .local_minus_utc();
+    let after_offset = (after + chrono::Duration::hours(24))
+        .with_timezone(zone)
+        .offset()
+        .fix()
+        .local_minus_utc();
+    let rewind = i64::from((before_offset - after_offset).max(0));
+    if rewind > 0 {
+        let earlier = search_in_zone(spec, after, zone, local - chrono::Duration::seconds(rewind))?;
+        return Ok(normal.min(earlier));
+    }
+    Ok(normal)
+}
+
+fn search_in_zone<TzImpl: TimeZone>(
+    spec: &CronSpec,
+    after: DateTime<Utc>,
+    zone: &TzImpl,
+    mut local: NaiveDateTime,
+) -> Result<i64, String> {
     local = local.with_nanosecond(0).unwrap_or(local);
     for _ in 0..3_000_000 {
         if !spec.months[(local.month() - 1) as usize] {
@@ -234,15 +262,12 @@ fn next_in_zone<TzImpl: TimeZone>(
             // Fall-back repeats the local hour: pick the earliest occurrence
             // strictly after `after`, never one that is already in the past.
             chrono::LocalResult::Ambiguous(first, second) => {
-                let candidate = if first.timestamp_millis() > after_ms {
-                    Some(first)
-                } else if second.timestamp_millis() > after_ms {
-                    Some(second)
-                } else {
-                    None
-                };
+                let candidate = [first.timestamp_millis(), second.timestamp_millis()]
+                    .into_iter()
+                    .filter(|value| *value > after_ms)
+                    .min();
                 if let Some(value) = candidate {
-                    return Ok(value.timestamp_millis());
+                    return Ok(value);
                 }
                 local += chrono::Duration::seconds(1);
             }
@@ -315,7 +340,7 @@ pub fn parse_interval(value: &str) -> Result<i64, String> {
     Ok(number.saturating_mul(multiplier).max(1000))
 }
 
-pub fn parse_once(value: &str) -> Result<i64, String> {
+pub fn parse_once(value: &str, timezone: &str) -> Result<i64, String> {
     let value = value.trim();
     if let Ok(timestamp) = value.parse::<i64>() {
         return Ok(if timestamp < 10_000_000_000 {
@@ -329,11 +354,20 @@ pub fn parse_once(value: &str) -> Result<i64, String> {
     }
     for format in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"] {
         if let Ok(value) = NaiveDateTime::parse_from_str(value, format) {
-            return Ok(Local
-                .from_local_datetime(&value)
+            let zone = parse_timezone(timezone)?;
+            let result = if zone == "local" {
+                Local
+                    .from_local_datetime(&value)
+                    .map(|time| time.timestamp_millis())
+            } else {
+                Tz::from_str(&zone)
+                    .map_err(|_| format!("未知时区: {zone}"))?
+                    .from_local_datetime(&value)
+                    .map(|time| time.timestamp_millis())
+            };
+            return result
                 .earliest()
-                .unwrap_or_else(|| Local.from_utc_datetime(&value))
-                .timestamp_millis());
+                .ok_or_else(|| "所选时区中该时间不存在（夏令时跳时）".to_string());
         }
     }
     Err("无法解析执行时间，请使用 2026-01-01 12:00 或 RFC3339".into())
@@ -348,7 +382,7 @@ pub fn next_run_ms(
     match kind {
         "cron" => next_cron_after(expression, timezone, after_ms),
         "interval" => Ok(after_ms + parse_interval(expression)?),
-        "once" => parse_once(expression),
+        "once" => parse_once(expression, timezone),
         "loop" => Ok(after_ms + parse_interval(expression)?),
         other => Err(format!("未知计划类型: {other}")),
     }
@@ -361,6 +395,10 @@ pub fn preview(
     after_ms: i64,
     count: usize,
 ) -> Result<Vec<i64>, String> {
+    if kind == "once" {
+        return parse_once(expression, timezone).map(|time| vec![time]);
+    }
+
     let mut values = Vec::new();
     let mut cursor = after_ms;
     for _ in 0..count.clamp(1, 10) {
@@ -414,6 +452,21 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_preview_returns_only_the_scheduled_time() {
+        assert_eq!(
+            preview(
+                "once",
+                "2027-01-15 12:00",
+                "America/New_York",
+                utc("2027-01-01T00:00:00Z"),
+                5,
+            )
+            .unwrap(),
+            vec![utc("2027-01-15T17:00:00Z")]
+        );
+    }
+
+    #[test]
     fn rejects_impossible_calendar_dates() {
         assert!(CronSpec::parse("0 0 30 2 *").is_err());
         assert!(CronSpec::parse("0 0 31 4 *").is_err());
@@ -433,6 +486,44 @@ mod tests {
         let next = next_cron_after("30 1 * * *", "America/New_York", after).unwrap();
         assert_eq!(next, utc("2026-11-01T06:30:00Z"));
         assert!(next > after);
+    }
+
+    #[test]
+    fn fall_back_finds_repeated_occurrence_in_actual_time_order() {
+        assert_eq!(
+            next_cron_after(
+                "30 1 * * *",
+                "America/New_York",
+                utc("2026-11-01T05:30:00Z")
+            )
+            .unwrap(),
+            utc("2026-11-01T06:30:00Z")
+        );
+        assert_eq!(
+            next_cron_after("* 1 * * *", "America/New_York", utc("2026-11-01T05:30:00Z")).unwrap(),
+            utc("2026-11-01T05:31:00Z")
+        );
+        assert_eq!(
+            next_cron_after("* 1 * * *", "America/New_York", utc("2026-11-01T05:59:00Z")).unwrap(),
+            utc("2026-11-01T06:00:00Z")
+        );
+    }
+
+    #[test]
+    fn once_uses_selected_zone_and_handles_dst() {
+        assert_eq!(
+            parse_once("2027-01-15 12:00", "America/New_York").unwrap(),
+            utc("2027-01-15T17:00:00Z")
+        );
+        assert_eq!(
+            parse_once("2027-01-15T12:00:00+02:00", "America/New_York").unwrap(),
+            utc("2027-01-15T10:00:00Z")
+        );
+        assert_eq!(
+            parse_once("2026-11-01 01:30", "America/New_York").unwrap(),
+            utc("2026-11-01T05:30:00Z")
+        );
+        assert!(parse_once("2026-03-08 02:30", "America/New_York").is_err());
     }
 
     #[test]

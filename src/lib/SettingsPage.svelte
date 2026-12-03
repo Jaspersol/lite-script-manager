@@ -275,6 +275,7 @@
   .label-row:has(h3) h3 { margin: 0; }
   .setting-check { display: flex; align-items: flex-start; gap: 9px; color: #626a76; font-size: 12.5px; line-height: 1.5; margin-bottom: 13px; }
   .setting-check input { accent-color: var(--accent); margin-top: 2px; }
+  .setting-check :global(.hint) { margin-left: 5px; vertical-align: middle; }
   .field { margin-bottom: 13px; }
   .textarea { min-height: 82px; font-size: 11.5px; }
   .about-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }

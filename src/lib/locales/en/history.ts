@@ -1,7 +1,7 @@
 export const history: Record<string, string> = {
   "清空运行历史": "Clear run history",
-  "清空全部运行历史？日志文件仍会保留，可在设置中调整日志保留策略。":
-    "Clear all run history? Log files are kept. You can change the log retention policy in Settings.",
+  "清空已结束的运行历史？运行中的记录和日志文件会保留。":
+    "Clear completed run history? Active records and log files will be kept.",
   "清空": "Clear",
   "已清理 {count} 条历史记录": "Cleared {count} history records",
   "清空历史": "Clear history",
@@ -19,6 +19,7 @@ export const history: Record<string, string> = {
   "退出码": "Exit code",
   "日志": "Log",
   "打开完整日志": "Open full log",
+  "在资源管理器中显示": "Show in file manager",
   "加载更多": "Load more",
   "停止原因": "Stop reason",
   "峰值内存": "Peak memory",

@@ -74,6 +74,7 @@ struct ProcessMeta {
     parent: u32,
     created_ms: i64,
     path: Option<String>,
+    command: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -186,8 +187,8 @@ fn parse_config(trigger: &Trigger) -> TriggerConfig {
     serde_json::from_str(&trigger.config_json).unwrap_or_default()
 }
 
-fn parse_actions(trigger: &Trigger) -> Vec<ActionSpec> {
-    serde_json::from_str(&trigger.actions_json).unwrap_or_default()
+fn parse_actions(trigger: &Trigger) -> Result<Vec<ActionSpec>, String> {
+    serde_json::from_str(&trigger.actions_json).map_err(|error| format!("动作配置无效: {error}"))
 }
 
 fn load_triggers(app: &AppHandle) -> Vec<Trigger> {
@@ -207,11 +208,12 @@ fn lower(value: &str) -> String {
 }
 
 fn enrich(meta: &mut ProcessMeta) {
-    if meta.path.is_some() {
-        return;
-    }
-    if let Some(command) = runner::process_command_line(meta.pid) {
-        meta.path = Some(command);
+    if meta.created_ms == 0 || runner::process_create_time_ms(meta.pid) != Some(meta.created_ms) { return; }
+    let path = runner::process_image_path(meta.pid);
+    let command = runner::process_command_line(meta.pid);
+    if runner::process_create_time_ms(meta.pid) == Some(meta.created_ms) {
+        if meta.path.is_none() { meta.path = path; }
+        if meta.command.is_none() { meta.command = command; }
     }
 }
 
@@ -245,14 +247,10 @@ fn process_matches(config: &TriggerConfig, meta: &ProcessMeta, parent_name: &str
     if config.path.trim().is_empty() && config.command.trim().is_empty() {
         return true;
     }
-    let Some(text) = meta.path.as_deref() else {
-        return false;
-    };
-    let text = lower(text);
-    if !config.path.trim().is_empty() && !text.contains(&lower(&config.path)) {
+    if !config.path.trim().is_empty() && !meta.path.as_deref().is_some_and(|text| lower(text).contains(&lower(&config.path))) {
         return false;
     }
-    if !config.command.trim().is_empty() && !text.contains(&lower(&config.command)) {
+    if !config.command.trim().is_empty() && !meta.command.as_deref().is_some_and(|text| lower(text).contains(&lower(&config.command))) {
         return false;
     }
     true
@@ -326,7 +324,7 @@ fn process_pids(config: &TriggerConfig, snapshot: &mut HashMap<u32, ProcessMeta>
     if needs_path {
         for pid in &candidates {
             if let Some(meta) = snapshot.get_mut(pid)
-                && meta.path.is_none()
+                && (meta.path.is_none() || meta.command.is_none())
             {
                 enrich(meta);
             }
@@ -436,7 +434,12 @@ pub fn fire_manual(app: &AppHandle, trigger_id: &str) -> Result<String, String> 
 
 fn fire_trigger(app: &AppHandle, trigger: &Trigger, event: &str) -> Result<String, String> {
     let state = app.state::<AppState>();
-    {
+    let lock = {
+        let mut locks = state.trigger_actions.lock().map_err(|_| "触发器状态锁失败".to_string())?;
+        locks.entry(trigger.id.clone()).or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))).clone()
+    };
+    let _guard = lock.lock().map_err(|_| "触发器状态锁失败".to_string())?;
+    let current = {
         let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
         // A trigger deleted while its event was in flight must not act.
         let Some(current) = db::get_trigger(&conn, &trigger.id)? else {
@@ -444,6 +447,9 @@ fn fire_trigger(app: &AppHandle, trigger: &Trigger, event: &str) -> Result<Strin
         };
         if !current.enabled && event != "manual" {
             return Ok("disabled".into());
+        }
+        if event != "manual" && (current.event_type != trigger.event_type || current.config_json != trigger.config_json) {
+            return Ok("changed".into());
         }
         if event != "manual"
             && current.cooldown_sec > 0
@@ -453,10 +459,19 @@ fn fire_trigger(app: &AppHandle, trigger: &Trigger, event: &str) -> Result<Strin
         {
             return Ok("cooldown".into());
         }
-    }
+        current
+    };
 
-    let actions = parse_actions(trigger);
+    let trigger = &current;
     let mut results = Vec::new();
+    let actions = match parse_actions(trigger) {
+        Ok(actions) => actions,
+        Err(error) => {
+            logging::app_log("ERROR", &format!("触发器 {} {error}", trigger.name));
+            results.push(error);
+            Vec::new()
+        }
+    };
     for action in actions {
         let result = match action.kind.as_str() {
             "run_script" => run_action_script(app, &action, trigger, false),
@@ -517,14 +532,15 @@ fn fire_trigger(app: &AppHandle, trigger: &Trigger, event: &str) -> Result<Strin
         results.push("no action".into());
     }
     let result = results.join("; ");
-    if let Ok(conn) = state.db.lock() {
-        let _ = db::record_trigger_event(
+    {
+        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        db::record_trigger_event(
             &conn,
             &Uuid::new_v4().to_string(),
             &trigger.id,
             event,
             &result,
-        );
+        )?;
     }
     let _ = app.emit("triggers-changed", ());
     let _ = app.emit(
@@ -556,6 +572,9 @@ fn run_action_script(
         timeout_sec: script.timeout_sec,
         success_codes: script.success_codes.clone(),
         overlap_policy: "skip".into(),
+        pending_due_at: None,
+        schedule_next: None,
+        manual_schedule: false,
     };
     let event = if restart {
         runner::restart_with(app, script, options)?
@@ -580,8 +599,17 @@ async fn fire_blocking(app: &AppHandle, trigger: &Trigger, event: String) -> Res
     }
 }
 
-async fn fire_process_matches(
-    app: &AppHandle,
+fn enqueue_trigger(sender: &tokio::sync::mpsc::Sender<(Trigger, String)>, trigger: &Trigger, event: String) -> bool {
+    if let Err(error) = sender.try_send((trigger.clone(), event)) {
+        logging::app_log("WARN", &format!("触发器动作队列已满或已关闭，事件未执行: {error}"));
+        false
+    } else {
+        true
+    }
+}
+
+fn fire_process_matches(
+    sender: &tokio::sync::mpsc::Sender<(Trigger, String)>,
     triggers: &[Trigger],
     event_type: &str,
     current: &HashMap<u32, ProcessMeta>,
@@ -609,33 +637,32 @@ async fn fire_process_matches(
                 continue;
             }
             let config = parse_config(trigger);
-            if process_matches(&config, &meta, &parent)
-                && let Err(error) =
-                    fire_blocking(app, trigger, format!("{event_type}:{}:{}", meta.name, pid))
-                        .await
-            {
-                logging::app_log("ERROR", &format!("触发器执行失败: {error}"));
+            if process_matches(&config, &meta, &parent) {
+                enqueue_trigger(sender, trigger, format!("{event_type}:{}:{}", meta.name, pid));
             }
         }
     }
 }
 
-async fn fire_script_event(app: &AppHandle, triggers: &[Trigger], event: &LifecycleEvent) {
-    let event_type = if matches!(event.status.as_str(), "running" | "starting") {
-        "script_started"
-    } else {
-        "script_exited"
-    };
+fn script_event_type(status: &str) -> Option<&'static str> {
+    match status {
+        "running" => Some("script_started"),
+        "exited" | "failed" | "stopped" => Some("script_exited"),
+        _ => None,
+    }
+}
+
+fn fire_script_event(sender: &tokio::sync::mpsc::Sender<(Trigger, String)>, triggers: &[Trigger], event: &LifecycleEvent) {
+    let Some(event_type) = script_event_type(&event.status) else { return };
     for trigger in triggers {
         if trigger.event_type == event_type
             && script_event_matches(&parse_config(trigger), &trigger.id, event)
         {
-            let _ = fire_blocking(
-                app,
+            enqueue_trigger(
+                sender,
                 trigger,
                 format!("{event_type}:{}:{}", event.script_id, event.status),
-            )
-            .await;
+            );
         }
     }
 }
@@ -658,17 +685,60 @@ fn needs_process_snapshot(triggers: &[Trigger]) -> bool {
         })
 }
 
+enum MonitorWake {
+    Changed,
+    Event(Result<LifecycleEvent, tokio::sync::broadcast::error::RecvError>),
+    Sample,
+}
+
+async fn wait_for_monitor(
+    wake: &tokio::sync::Notify,
+    lifecycle: &mut tokio::sync::broadcast::Receiver<LifecycleEvent>,
+    tick: &mut tokio::time::Interval,
+) -> MonitorWake {
+    tokio::select! {
+        biased;
+        _ = wake.notified() => MonitorWake::Changed,
+        _ = tick.tick() => MonitorWake::Sample,
+        event = lifecycle.recv() => MonitorWake::Event(event),
+    }
+}
+
+async fn consume_actions<F, Fut>(mut receiver: tokio::sync::mpsc::Receiver<(Trigger, String)>, mut execute: F)
+where
+    F: FnMut(Trigger, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some((trigger, event)) = receiver.recv().await {
+        execute(trigger, event).await;
+    }
+}
+
 fn monitor_loop(app: AppHandle) {
+    let (action_tx, action_rx) = tokio::sync::mpsc::channel::<(Trigger, String)>(256);
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        consume_actions(action_rx, |trigger, event| {
+            let app = worker_app.clone();
+            async move {
+                if let Err(error) = fire_blocking(&app, &trigger, event).await {
+                    logging::app_log("ERROR", &format!("触发器执行失败: {error}"));
+                }
+            }
+        }).await;
+    });
+    let mut lifecycle = app.state::<AppState>().lifecycle_tx.subscribe();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let mut previous: Option<HashMap<u32, ProcessMeta>> = None;
         let mut states = ResourceStates::default();
         let mut signatures: HashMap<String, String> = HashMap::new();
         let mut sampler = CpuSampler::default();
-        let mut lifecycle = state.lifecycle_tx.subscribe();
         let mut triggers: Vec<Trigger> = Vec::new();
         let mut loaded_generation = u64::MAX;
         let mut interval_ms: u64 = 1000;
+        let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let generation = state.trigger_generation.load(Ordering::Relaxed);
@@ -684,6 +754,8 @@ fn monitor_loop(app: AppHandle) {
                         .unwrap_or(1000)
                         .clamp(250, 60_000) as u64
                 };
+                tick = tokio::time::interval(Duration::from_millis(interval_ms));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 if triggers.is_empty() {
                     previous = None;
                 }
@@ -691,20 +763,27 @@ fn monitor_loop(app: AppHandle) {
             if triggers.is_empty() {
                 tokio::select! {
                     _ = state.trigger_wake.notified() => {}
-                    _ = lifecycle.recv() => {}
+                    event = lifecycle.recv() => {
+                        if let Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) = event {
+                            logging::app_log("WARN", &format!("触发器生命周期消息积压，丢失 {count} 条"));
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
                 continue;
             }
 
-            tokio::select! {
-                _ = state.trigger_wake.notified() => {}
-                event = lifecycle.recv() => {
-                    if let Ok(event) = event {
-                        fire_script_event(&app, &triggers, &event).await;
+            match wait_for_monitor(&state.trigger_wake, &mut lifecycle, &mut tick).await {
+                MonitorWake::Changed => continue,
+                MonitorWake::Event(event) => {
+                    match event {
+                        Ok(event) => fire_script_event(&action_tx, &triggers, &event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => logging::app_log("WARN", &format!("触发器生命周期消息积压，丢失 {count} 条")),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
+                    continue;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+                MonitorWake::Sample => {}
             }
 
             let mut snapshot: Option<HashMap<u32, ProcessMeta>> = None;
@@ -715,11 +794,10 @@ fn monitor_loop(app: AppHandle) {
                     // Read every tick: a reused PID is told apart by its creation time.
                     let created_ms = runner::process_create_time_ms(pid).unwrap_or(0);
                     // Backfill cached command lines first so only missing ones are read.
-                    let path = previous
+                    let old = previous
                         .as_ref()
                         .and_then(|values| values.get(&pid))
-                        .filter(|old| old.created_ms == created_ms)
-                        .and_then(|old| old.path.clone());
+                        .filter(|old| created_ms != 0 && old.created_ms == created_ms);
                     current.insert(
                         pid,
                         ProcessMeta {
@@ -727,16 +805,15 @@ fn monitor_loop(app: AppHandle) {
                             name,
                             parent,
                             created_ms,
-                            path,
+                            path: old.and_then(|old| old.path.clone()),
+                            command: old.and_then(|old| old.command.clone()),
                         },
                     );
                 }
                 enrich_process_triggers(&triggers, &mut current);
                 if let Some(previous) = previous.as_ref() {
-                    fire_process_matches(&app, &triggers, "process_started", &current, previous)
-                        .await;
-                    fire_process_matches(&app, &triggers, "process_exited", &current, previous)
-                        .await;
+                    fire_process_matches(&action_tx, &triggers, "process_started", &current, previous);
+                    fire_process_matches(&action_tx, &triggers, "process_exited", &current, previous);
                 }
                 snapshot = Some(current);
             }
@@ -801,19 +878,23 @@ fn monitor_loop(app: AppHandle) {
                     .join("+");
                 let active = states.active.entry(trigger.id.clone()).or_default();
                 if trigger.event_type == "resource_enter" {
-                    if resource_enter_step(active, all_true, armed, all_exit)
-                        && let Err(error) =
-                            fire_blocking(&app, trigger, format!("resource_enter:{label}")).await
-                    {
-                        logging::app_log("ERROR", &format!("资源触发器失败: {error}"));
-                    }
-                } else if resource_exit_step(active, all_true, armed, all_exit) {
-                    let _ = fire_blocking(&app, trigger, format!("resource_exit:{label}")).await;
+                    queue_resource_edge(active, true, all_true, armed, all_exit, &action_tx, trigger, &label);
+                } else {
+                    queue_resource_edge(active, false, all_true, armed, all_exit, &action_tx, trigger, &label);
                 }
             }
             previous = snapshot;
         }
     });
+}
+
+fn queue_resource_edge(active: &mut bool, entering: bool, all_true: bool, armed: bool, all_exit: bool,
+    sender: &tokio::sync::mpsc::Sender<(Trigger, String)>, trigger: &Trigger, label: &str) {
+    let fired = if entering { resource_enter_step(active, all_true, armed, all_exit) }
+        else { resource_exit_step(active, all_true, armed, all_exit) };
+    if fired && !enqueue_trigger(sender, trigger, format!("resource_{}:{label}", if entering { "enter" } else { "exit" })) {
+        *active = !entering;
+    }
 }
 
 pub fn start(app: &AppHandle) {
@@ -824,6 +905,112 @@ pub fn start(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_actions_are_reported_instead_of_treated_as_empty() {
+        let trigger = Trigger { id: "t".into(), name: "t".into(), enabled: true, event_type: "script_started".into(), config_json: "{}".into(), actions_json: "{broken".into(), cooldown_sec: 0, last_triggered_at: None, last_result: None, created_at: 0, updated_at: 0 };
+        assert!(parse_actions(&trigger).unwrap_err().contains("动作配置无效"));
+    }
+
+    #[tokio::test]
+    async fn resource_edge_retries_after_queue_full() {
+        let trigger = Trigger { id: "t".into(), name: "t".into(), enabled: true, event_type: "resource_enter".into(), config_json: "{}".into(), actions_json: "[]".into(), cooldown_sec: 0, last_triggered_at: None, last_result: None, created_at: 0, updated_at: 0 };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.send((trigger.clone(), "busy".into())).await.unwrap();
+        let mut active = false;
+        queue_resource_edge(&mut active, true, true, true, false, &tx, &trigger, "cpu");
+        assert!(!active);
+        rx.recv().await.unwrap();
+        queue_resource_edge(&mut active, true, true, true, false, &tx, &trigger, "cpu");
+        assert!(active);
+        assert_eq!(rx.recv().await.unwrap().1, "resource_enter:cpu");
+    }
+
+    #[tokio::test]
+    async fn slow_action_does_not_block_sampling_or_event_consumption() {
+        let trigger = Trigger { id: "t".into(), name: "test".into(), enabled: true, event_type: "script_started".into(), config_json: "{}".into(), actions_json: "[]".into(), cooldown_sec: 0, last_triggered_at: None, last_result: None, created_at: 0, updated_at: 0 };
+        let (action_tx, action_rx) = tokio::sync::mpsc::channel(4);
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started = Some(started_tx);
+        let worker_gate = gate.clone();
+        let worker = tokio::spawn(consume_actions(action_rx, move |_, _| {
+            let gate = worker_gate.clone();
+            let started = started.take();
+            async move {
+                if let Some(started) = started { let _ = started.send(()); gate.notified().await; }
+            }
+        }));
+        action_tx.send((trigger.clone(), "slow".into())).await.unwrap();
+        started_rx.await.unwrap();
+        let wake = tokio::sync::Notify::new();
+        let (events, mut lifecycle) = tokio::sync::broadcast::channel(16);
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        events.send(LifecycleEvent { run_id: "r".into(), script_id: "s".into(), status: "running".into(), exit_code: None, source: "manual".into(), source_id: None }).unwrap();
+        assert!(matches!(wait_for_monitor(&wake, &mut lifecycle, &mut tick).await, MonitorWake::Sample));
+        let received = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(wait_for_monitor(&wake, &mut lifecycle, &mut tick).await, MonitorWake::Event(Ok(_))) { break; }
+            }
+        }).await;
+        assert!(received.is_ok());
+        assert!(action_tx.try_send((trigger, "next".into())).is_ok());
+        gate.notify_one();
+        drop(action_tx);
+        tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn due_sample_is_not_starved_by_script_events() {
+        let wake = tokio::sync::Notify::new();
+        let (sender, mut receiver) = tokio::sync::broadcast::channel(1024);
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let event = LifecycleEvent { run_id: "r".into(), script_id: "s".into(), status: "running".into(), exit_code: None, source: "manual".into(), source_id: None };
+        for _ in 0..500 { sender.send(event.clone()).unwrap(); }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(matches!(wait_for_monitor(&wake, &mut receiver, &mut tick).await, MonitorWake::Sample));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+        let mut samples = 1;
+        let mut events = 0;
+        while tokio::time::Instant::now() < deadline {
+            match wait_for_monitor(&wake, &mut receiver, &mut tick).await {
+                MonitorWake::Sample => samples += 1,
+                MonitorWake::Event(Ok(_)) => events += 1,
+                _ => {}
+            }
+        }
+        assert!(events > 0);
+        assert!((3..=6).contains(&samples), "samples={samples}");
+    }
+
+    #[tokio::test]
+    async fn script_events_use_bounded_queue_and_keep_order() {
+        let trigger = Trigger {
+            id: "t".into(), name: "test".into(), enabled: true,
+            event_type: "script_started".into(), config_json: "{}".into(), actions_json: "[]".into(),
+            cooldown_sec: 0, last_triggered_at: None, last_result: None, created_at: 0, updated_at: 0,
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        for id in ["first", "second", "overflow"] {
+            let event = LifecycleEvent { run_id: id.into(), script_id: id.into(), status: "running".into(), exit_code: None, source: "manual".into(), source_id: None };
+            fire_script_event(&sender, std::slice::from_ref(&trigger), &event);
+        }
+        assert_eq!(receiver.recv().await.unwrap().1, "script_started:first:running");
+        assert_eq!(receiver.recv().await.unwrap().1, "script_started:second:running");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_actual_start_and_terminal_states_match_script_events() {
+        assert_eq!(script_event_type("running"), Some("script_started"));
+        for status in ["exited", "failed", "stopped"] {
+            assert_eq!(script_event_type(status), Some("script_exited"));
+        }
+        for status in ["starting", "stopping", "queued", "unknown"] {
+            assert_eq!(script_event_type(status), None);
+        }
+    }
 
     fn config(json: &str) -> TriggerConfig {
         serde_json::from_str(json).expect("valid trigger config")
@@ -836,6 +1023,7 @@ mod tests {
             parent: 1,
             created_ms: 0,
             path: path.map(str::to_string),
+            command: path.map(str::to_string),
         }
     }
 
@@ -846,6 +1034,25 @@ mod tests {
         );
         let process = meta(Some(r"C:\Windows\System32\notepad.exe"));
         assert!(process_matches(&config, &process, "explorer.exe"));
+    }
+
+    #[test]
+    fn image_path_and_command_are_matched_independently() {
+        let mut process = meta(Some(r"C:\Program Files\工具\app.exe"));
+        process.command = Some(r#"app.exe --input "C:\other\file.txt""#.into());
+        assert!(process_matches(&config(r#"{"path":"program files\\工具\\app.exe","command":"--input"}"#), &process, ""));
+        assert!(!process_matches(&config(r#"{"path":"other\\file.txt"}"#), &process, ""));
+        assert!(!process_matches(&config(r#"{"command":"program files"}"#), &process, ""));
+        process.command = None;
+        assert!(process_matches(&config(r#"{"path":"app.exe"}"#), &process, ""));
+        assert!(!process_matches(&config(r#"{"command":"--input"}"#), &process, ""));
+    }
+
+    #[test]
+    fn current_process_image_path_is_read_from_windows() {
+        let pid = std::process::id();
+        let path = runner::process_image_path(pid).expect("current process image path");
+        assert_eq!(std::path::Path::new(&path).file_name(), std::env::current_exe().unwrap().file_name());
     }
 
     #[test]
@@ -877,6 +1084,7 @@ mod tests {
                 parent: 0,
                 created_ms,
                 path: None,
+                command: None,
             },
         )
     }
@@ -964,6 +1172,7 @@ mod name_tests {
             parent: 0,
             created_ms: 0,
             path: None,
+            command: None,
         };
         let config: TriggerConfig =
             serde_json::from_str(r#"{"name":"Explorer","parent":"WinLogon"}"#).unwrap();

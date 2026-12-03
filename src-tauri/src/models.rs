@@ -292,6 +292,10 @@ pub struct StartOptions {
     pub timeout_sec: Option<i64>,
     pub success_codes: String,
     pub overlap_policy: String,
+    pub pending_due_at: Option<i64>,
+    /// Next schedule time to persist with the newly created run.
+    pub schedule_next: Option<Option<i64>>,
+    pub manual_schedule: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

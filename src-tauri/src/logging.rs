@@ -174,14 +174,8 @@ pub fn path_allowed(path: &Path, allowed_roots: &str) -> bool {
 static LAST_AUTO_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);
 const AUTO_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 
-pub fn prune_logs(conn: &Connection, data_dir: &Path) -> Result<(), String> {
-    let retention_days = settings::get_i64(conn, "log_retention_days", 14).max(0);
-    let max_bytes = settings::get_i64(conn, "log_max_total_mb", 200).max(0) as u64 * 1024 * 1024;
-    prune_log_files(conn, data_dir, retention_days, max_bytes)
-}
-
 /// Runs at most once per [`AUTO_PRUNE_INTERVAL`].
-pub fn auto_prune_logs(db: &Mutex<Connection>, data_dir: &Path) {
+pub fn auto_prune_logs(db: &Mutex<Connection>, registration: &Mutex<()>, data_dir: &Path) {
     let due = LAST_AUTO_PRUNE
         .lock()
         .map(|mut last| {
@@ -196,117 +190,69 @@ pub fn auto_prune_logs(db: &Mutex<Connection>, data_dir: &Path) {
     if !due {
         return;
     }
-    if let Ok(conn) = db.lock() {
+    let limits = if let Ok(conn) = db.lock() {
         let retention_days = settings::get_i64(&conn, "log_retention_days", 14).max(0);
         let max_bytes =
             settings::get_i64(&conn, "log_max_total_mb", 200).max(0) as u64 * 1024 * 1024;
-        let _ = prune_log_files(&conn, data_dir, retention_days, max_bytes);
+        Some((retention_days, max_bytes))
+    } else { None };
+    let Some((retention_days, max_bytes)) = limits else { return };
+    prune_log_files(db, registration, data_dir, retention_days, max_bytes);
+}
+
+fn prune_log_files(db: &Mutex<Connection>, registration: &Mutex<()>, data_dir: &Path, retention_days: i64, max_bytes: u64) {
+    let files = scan_log_files(data_dir);
+    let cutoff = if retention_days > 0 {
+        SystemTime::now().checked_sub(Duration::from_secs(retention_days as u64 * 86_400))
+    } else { None };
+    let mut total = files.iter().map(|(_, _, size)| *size).sum::<u64>();
+    let mut files = files;
+    files.sort_by_key(|(_, modified, _)| *modified);
+    let mut removed = Vec::new();
+    for (path, modified, size) in files {
+        if !cutoff.is_some_and(|cutoff| modified < cutoff) && (max_bytes == 0 || total <= max_bytes) { continue; }
+        let Some(run_id) = path.file_stem().and_then(|value| value.to_str()) else { continue };
+        // Hold the DB lock only across the final check and deletion. A new run
+        // registers its unique log path under this same lock.
+        let Ok(_registration) = registration.lock() else { break };
+        let Ok(conn) = db.lock() else { break };
+        let safe_to_remove: bool = conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND (log_path IS NULL OR log_path<>?2 OR status NOT IN ('exited','failed','stopped'))) ",
+            params![run_id, path.to_string_lossy().as_ref()], |row| row.get(0),
+        ).unwrap_or(false);
+        if safe_to_remove && std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+            removed.push(run_id.to_string());
+        }
+    }
+    if !removed.is_empty() && let Ok(mut conn) = db.lock() && let Ok(tx) = conn.transaction() {
+        for id in removed {
+            let _ = tx.execute("UPDATE runs SET log_path=NULL WHERE id=?1 AND status NOT IN ('running','stopping','starting','queued')", params![id]);
+        }
+        let _ = tx.commit();
     }
 }
 
-/// Returns the lowercased canonical form used to compare log paths.
-fn normalise_log_path(path: &Path) -> String {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_lowercase()
-}
-
-/// Log files that a live run still appends to; pruning must never remove them.
-fn active_log_paths(conn: &Connection) -> Vec<String> {
-    let Ok(mut statement) = conn.prepare(
-        "SELECT log_path FROM runs
-         WHERE log_path IS NOT NULL AND status IN ('running', 'stopping', 'starting', 'queued')",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
-        return Vec::new();
-    };
-    rows.flatten()
-        .map(|path| normalise_log_path(Path::new(&path)))
-        .collect()
-}
-
-/// Drops the log reference from the run so the UI does not point at a missing file.
-fn clear_run_log_path(conn: &Connection, path: &Path) {
-    let Some(run_id) = path.file_stem().and_then(|value| value.to_str()) else {
-        return;
-    };
-    let _ = conn.execute(
-        "UPDATE runs SET log_path=NULL WHERE id=?1 AND log_path IS NOT NULL",
-        params![run_id],
-    );
-}
-
-/// `retention_days == 0` means "no age-based cleanup" and `max_bytes == 0` means
-/// "no size cap"; both keep files instead of deleting them. The log file of a
-/// live run is never removed.
-fn prune_log_files(
-    conn: &Connection,
-    data_dir: &Path,
-    retention_days: i64,
-    max_bytes: u64,
-) -> Result<(), String> {
-    let root = data_dir.join("logs");
-    if !root.exists() {
-        return Ok(());
-    }
-    let active = active_log_paths(conn);
-    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-    let mut stack = vec![root.clone()];
+fn scan_log_files(data_dir: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
+    let mut files = Vec::new();
+    let mut stack = vec![data_dir.join("logs")];
     while let Some(directory) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
+        let Ok(entries) = std::fs::read_dir(directory) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|v| v.to_str()) == Some("log")
+            if path.is_dir() { stack.push(path); }
+            else if path.extension().and_then(|v| v.to_str()) == Some("log")
                 && path.file_name().and_then(|v| v.to_str()) != Some("app.log")
-                && !active.contains(&normalise_log_path(&path))
-            {
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
-                };
-                let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                files.push((path, modified, metadata.len()));
-            }
+                && let Ok(metadata) = entry.metadata() {
+                    files.push((path, metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH), metadata.len()));
+                }
         }
     }
+    files
+}
 
-    let mut removed: Vec<PathBuf> = Vec::new();
-    if retention_days > 0 {
-        let cutoff = SystemTime::now()
-            .checked_sub(Duration::from_secs(retention_days as u64 * 86_400))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        for (path, modified, _) in &files {
-            if *modified < cutoff && std::fs::remove_file(path).is_ok() {
-                removed.push(path.clone());
-            }
-        }
-        files.retain(|(path, _, _)| !removed.contains(path));
-    }
-
-    if max_bytes > 0 {
-        let mut total = files.iter().map(|(_, _, size)| *size).sum::<u64>();
-        files.sort_by_key(|(_, modified, _)| *modified);
-        for (path, _, size) in files {
-            if total <= max_bytes {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(size);
-                removed.push(path);
-            }
-        }
-    }
-
-    for path in removed {
-        clear_run_log_path(conn, &path);
-    }
-    Ok(())
+pub fn log_total_bytes(data_dir: &Path) -> u64 {
+    scan_log_files(data_dir).iter().fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size))
 }
 
 #[cfg(test)]
@@ -360,7 +306,9 @@ mod tests {
         let older = write_log(&conn, &dir, "run-a", "exited", 4);
         let newest = write_log(&conn, &dir, "run-b", "exited", 4);
 
-        prune_log_files(&conn, &dir, 0, 0).expect("prune");
+        let conn = Mutex::new(conn);
+        prune_log_files(&conn, &Mutex::new(()), &dir, 0, 0);
+        let conn = conn.into_inner().unwrap();
 
         assert!(active.exists(), "active log must survive");
         assert!(older.exists(), "retention 0 keeps logs");
@@ -377,8 +325,10 @@ mod tests {
         let first = write_log(&conn, &dir, "run-a", "exited", 4);
         let second = write_log(&conn, &dir, "run-b", "exited", 4);
 
-        // Two inactive files of 4 bytes each: the oldest is dropped to fit 4.
-        prune_log_files(&conn, &dir, 0, 4).expect("prune");
+        // The active file consumes four bytes of the eight-byte total budget.
+        let conn = Mutex::new(conn);
+        prune_log_files(&conn, &Mutex::new(()), &dir, 0, 8);
+        let conn = conn.into_inner().unwrap();
         assert!(active.exists(), "active log must survive");
         let removed_first = !first.exists();
         let removed_second = !second.exists();
@@ -397,7 +347,9 @@ mod tests {
         }
 
         // Shrinking the cap below the last inactive file removes it too.
-        prune_log_files(&conn, &dir, 0, 1).expect("prune");
+        let conn = Mutex::new(conn);
+        prune_log_files(&conn, &Mutex::new(()), &dir, 0, 1);
+        let conn = conn.into_inner().unwrap();
         assert!(active.exists(), "active log must always survive");
         assert!(!first.exists() && !second.exists());
         assert_eq!(stored_path(&conn, "run-a"), None);
@@ -412,9 +364,46 @@ mod tests {
         let (conn, dir) = setup();
         let log = write_log(&conn, &dir, "run-a", "exited", 4);
 
-        prune_log_files(&conn, &dir, 1, 0).expect("prune");
+        let conn = Mutex::new(conn);
+        prune_log_files(&conn, &Mutex::new(()), &dir, 1, 0);
         assert!(log.exists(), "a one-day-old log is still fresh");
 
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn pruning_removes_orphaned_log() {
+        let (conn, dir) = setup();
+        let path = dir.join("logs").join("script-1").join("starting.log");
+        std::fs::write(&path, b"pending").unwrap();
+        let conn = Mutex::new(conn);
+        prune_log_files(&conn, &Mutex::new(()), &dir, 0, 1);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pruning_waits_for_log_registration() {
+        use std::sync::{Arc, mpsc};
+        let (conn, dir) = setup();
+        let path = dir.join("logs").join("script-1").join("starting.log");
+        std::fs::write(&path, b"pending").unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let registration = Arc::new(Mutex::new(()));
+        let held = registration.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let thread_db = db.clone();
+        let thread_registration = registration.clone();
+        let thread_dir = dir.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            prune_log_files(&thread_db, &thread_registration, &thread_dir, 0, 1);
+        });
+        started_rx.recv().unwrap();
+        db.lock().unwrap().execute("INSERT INTO runs (id, log_path, status) VALUES (?1,?2,'running')", params!["starting", path.display().to_string()]).unwrap();
+        drop(held);
+        worker.join().unwrap();
+        assert!(path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

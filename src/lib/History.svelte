@@ -71,10 +71,18 @@
     }
   }
 
+  async function revealLog(run: RunRecord) {
+    try {
+      await api.revealLogFile(run.id);
+    } catch (error) {
+      notify(friendlyError(error), "error");
+    }
+  }
+
   async function clearHistory() {
     const ok = await confirmDialog({
       title: t("清空运行历史"),
-      message: t("清空全部运行历史？日志文件仍会保留，可在设置中调整日志保留策略。"),
+      message: t("清空已结束的运行历史？运行中的记录和日志文件会保留。"),
       confirmLabel: t("清空"),
       danger: true,
     });
@@ -168,7 +176,7 @@
         <div class="empty-state small"><h2>{t("没有运行记录")}</h2><p>{t("手动或自动运行脚本后会出现在这里。")}</p></div>
       {:else}
         <div class="table-card">
-          <div class="table-head run-grid"><span>{t("开始时间")}</span><span>{t("脚本")}</span><span>{t("来源")}</span><span>{t("状态")}</span><span>{t("耗时")}</span><span>{t("退出码")}</span><span class="right">{t("日志")}</span></div>
+          <div class="table-head run-grid"><span>{t("开始时间")}</span><span>{t("脚本")}</span><span>{t("来源")}</span><span>{t("状态")}</span><span>{t("耗时")}</span><span class="right">{t("日志")}</span></div>
           {#each runs as run (run.id)}
             <button class="table-row run-grid run-row" class:selected={selected?.id === run.id} onclick={() => selectRun(run)}>
               <span class="cell-sub">{formatTime(run.started_at)}</span>
@@ -176,8 +184,7 @@
               <span class="badge">{sourceLabel(run.source)}</span>
               <span><span class="badge" class:ok={run.status === "running" || run.status === "exited"} class:bad={run.status === "failed"}>{statusLabel(run.status)}</span></span>
               <span class="cell-sub">{formatDuration(run.started_at, run.ended_at)}</span>
-              <span class="mono tiny">{exitCodeText(run.exit_code)}</span>
-              <span class="right"><span class="log-open" role="button" tabindex="0" title={t("打开完整日志")} aria-label={t("打开完整日志")} onclick={(event) => { event.stopPropagation(); openFullLog(run); }} onkeydown={(event) => { if (event.key === "Enter") { event.stopPropagation(); openFullLog(run); } }}><Icon name="file" size={14} /></span></span>
+              <span class="log-actions"><span class="log-open" role="button" tabindex="0" title={t("打开完整日志")} aria-label={t("打开完整日志")} onclick={(event) => { event.stopPropagation(); openFullLog(run); }} onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); openFullLog(run); } }}><Icon name="file" size={14} /></span><span class="log-open" role="button" tabindex="0" title={t("在资源管理器中显示")} aria-label={t("在资源管理器中显示")} onclick={(event) => { event.stopPropagation(); revealLog(run); }} onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); revealLog(run); } }}><Icon name="folder" size={14} /></span></span>
             </button>
           {/each}
         </div>
@@ -207,7 +214,7 @@
           <span>{t("日志大小")}</span><strong>{formatBytes(selected.log_bytes)}</strong>
         </div>
         {#if selected.error}<div class="detail-error">{tBackend(selected.error)}</div>{/if}
-        <div class="detail-head log-head"><strong>{t("日志尾部")}</strong><button class="btn btn-sm" onclick={() => openFullLog(selected!)}>{t("打开完整日志")}</button></div>
+        <div class="detail-head log-head"><strong>{t("日志尾部")}</strong></div>
         <div class="log-view mono">
           {#if logLoading}
             <div class="log-empty">{t("正在读取…")}</div>
@@ -233,7 +240,7 @@
   .history-layout { display: grid; grid-template-columns: minmax(0, 1.48fr) minmax(264px, .78fr); gap: 12px; align-items: start; }
   .history-list { min-width: 0; }
   .table-card { border: 1px solid var(--line-soft); border-radius: 16px; overflow: hidden; background: #fff; }
-  .run-grid { display: grid; grid-template-columns: 110px minmax(72px, 1fr) 46px 52px 44px 38px 30px; gap: 6px; align-items: center; }
+  .run-grid { display: grid; grid-template-columns: 110px minmax(72px, 1fr) 46px 52px 44px 54px; gap: 6px; align-items: center; }
   .table-head {
     padding: 11px 13px; color: #8b929d; font-size: 11px; font-weight: 500;
     letter-spacing: .01em; background: #fafbfc; border-bottom: 1px solid var(--line-soft);
@@ -267,6 +274,7 @@
   .detail-grid strong { font-weight: 500; color: #4b525d; }
   .detail-error { padding: 9px 11px; border: 1px solid #f2dddd; border-radius: 10px; color: #ad5c5c; background: #fffafa; font-size: 11px; line-height: 1.5; margin-bottom: 13px; }
   .log-head { margin-top: 10px; margin-bottom: 9px; align-items: center; }
+  .log-actions { display: flex; justify-content: flex-end; }
   .log-view {
     height: 250px; overflow: auto; background: #f8f9fb; border: 1px solid var(--line-soft);
     border-radius: 11px; padding: 11px 12px; font-size: 11px; line-height: 1.65;
@@ -282,7 +290,6 @@
     .history-layout { grid-template-columns: 1fr; }
   }
   @media (max-width: 760px) {
-    .run-grid { grid-template-columns: 92px minmax(80px, 1fr) 46px 52px 44px; }
-    .run-grid > :nth-child(6), .run-grid > :nth-child(7) { display: none; }
+    .run-grid { grid-template-columns: 92px minmax(60px, 1fr) 46px 52px 44px 54px; }
   }
 </style>

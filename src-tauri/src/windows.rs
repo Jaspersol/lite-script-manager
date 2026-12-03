@@ -2,6 +2,8 @@ use crate::runner;
 use crate::settings;
 use crate::state::AppState;
 use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
@@ -18,6 +20,10 @@ const PANEL_WATCH_INTERVAL: Duration = Duration::from_millis(120);
 /// About five seconds of never gaining focus.
 const PANEL_FOCUS_GIVE_UP_TICKS: u32 = 40;
 static PANEL_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static TRAY_CLICK_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static TRAY_DOUBLE_CLICK_RELEASE: AtomicBool = AtomicBool::new(false);
 
 const PANEL_LABEL: &str = "panel";
 const MAIN_LABEL: &str = "main";
@@ -34,15 +40,23 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip("LSM")
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
-                toggle_panel(tray.app_handle());
+            } => tray_single_click(tray.app_handle()),
+            #[cfg(windows)]
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                TRAY_CLICK_GENERATION.fetch_add(1, Ordering::SeqCst);
+                TRAY_DOUBLE_CLICK_RELEASE.store(true, Ordering::SeqCst);
+                close_panel(tray.app_handle());
+                open_main(tray.app_handle());
             }
+            _ => {}
         })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
@@ -60,6 +74,28 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     }
     builder.build(app)?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn tray_single_click(app: &AppHandle) {
+    if TRAY_DOUBLE_CLICK_RELEASE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let dismissed = consume_recent_panel_blur();
+    let generation = TRAY_CLICK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    let delay = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(u64::from(delay))).await;
+        if !dismissed && TRAY_CLICK_GENERATION.load(Ordering::SeqCst) == generation {
+            toggle_panel(&app);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn tray_single_click(app: &AppHandle) {
+    toggle_panel(app);
 }
 
 /// Notifies that a newer release is available, in the configured UI language.
@@ -308,15 +344,7 @@ pub fn open_panel(app: &AppHandle) {
 }
 
 pub fn toggle_panel(app: &AppHandle) {
-    let recently_dismissed = PANEL_BLUR_AT
-        .lock()
-        .ok()
-        .and_then(|at| *at)
-        .is_some_and(|at| at.elapsed() < PANEL_REOPEN_GUARD);
-    if recently_dismissed {
-        if let Ok(mut at) = PANEL_BLUR_AT.lock() {
-            *at = None;
-        }
+    if consume_recent_panel_blur() {
         return;
     }
     run_off_main(app, |app| {
@@ -326,6 +354,20 @@ pub fn toggle_panel(app: &AppHandle) {
             let _ = ensure_panel(app);
         }
     });
+}
+
+fn consume_recent_panel_blur() -> bool {
+    let recently_dismissed = PANEL_BLUR_AT
+        .lock()
+        .ok()
+        .and_then(|at| *at)
+        .is_some_and(|at| at.elapsed() < PANEL_REOPEN_GUARD);
+    if recently_dismissed {
+        if let Ok(mut at) = PANEL_BLUR_AT.lock() {
+            *at = None;
+        }
+    }
+    recently_dismissed
 }
 
 pub fn close_panel(app: &AppHandle) {

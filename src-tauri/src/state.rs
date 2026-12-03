@@ -25,6 +25,13 @@ pub struct AppState {
     pub log_streaming: AtomicBool,
     pub lifecycle_tx: broadcast::Sender<LifecycleEvent>,
     pub scheduler_wake: Arc<Notify>,
+    /// Serializes schedule/run association with lifecycle reconciliation.
+    pub schedule_results: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub trigger_actions: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Serializes log budget checks and writes across active runs.
+    pub log_budget: tokio::sync::Mutex<Option<(u64, std::time::Instant)>>,
+    /// Protects the interval between creating a log and registering its run.
+    pub log_registration: Mutex<()>,
     pub trigger_wake: Arc<Notify>,
 }
 
@@ -45,6 +52,10 @@ impl AppState {
             log_streaming: AtomicBool::new(false),
             lifecycle_tx,
             scheduler_wake: Arc::new(Notify::new()),
+            schedule_results: Mutex::new(HashMap::new()),
+            trigger_actions: Mutex::new(HashMap::new()),
+            log_budget: tokio::sync::Mutex::new(None),
+            log_registration: Mutex::new(()),
             trigger_wake: Arc::new(Notify::new()),
         }
     }

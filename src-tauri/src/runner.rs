@@ -23,6 +23,7 @@ const MAX_LINE_CHARS: usize = 16_384;
 #[cfg(windows)]
 pub struct JobHandle {
     handle: isize,
+    external: Vec<isize>,
 }
 
 #[cfg(windows)]
@@ -111,18 +112,32 @@ impl JobHandle {
             }
             return Err(error);
         }
-        Ok(Self { handle })
+        Ok(Self { handle, external: Vec::new() })
     }
 
-    pub fn attach_many(pids: &[u32]) -> Result<Self, String> {
+    pub fn attach_many(pids: &[u32], started: &[Option<i64>]) -> Result<(Self, Vec<u32>, Vec<Option<i64>>), String> {
         let handle = create_job_object()?;
         let mut assigned = 0usize;
-        for pid in pids {
-            if assign_process_to_job(handle, *pid).is_ok() {
+        let mut external = Vec::new();
+        let mut accepted_pids = Vec::new();
+        let mut accepted_started = Vec::new();
+        for (index, pid) in pids.iter().enumerate() {
+            let expected = started.get(index).copied().flatten();
+            let Some(process) = open_external_process(*pid, expected) else {
+                logging::app_log("WARN", &format!("无法验证接管进程 {pid} 的身份"));
+                continue;
+            };
+            let assigned_to_job = unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(handle as _, process as _) } != 0;
+            accepted_pids.push(*pid);
+            accepted_started.push(expected);
+            if assigned_to_job {
                 assigned += 1;
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(process as _); }
+            } else {
+                external.push(process);
             }
         }
-        if assigned == 0 {
+        if assigned == 0 && external.is_empty() {
             unsafe {
                 windows_sys::Win32::Foundation::CloseHandle(
                     handle as windows_sys::Win32::Foundation::HANDLE,
@@ -130,12 +145,15 @@ impl JobHandle {
             }
             return Err("没有进程可以加入 Job Object".to_string());
         }
-        Ok(Self { handle })
+        Ok((Self { handle, external }, accepted_pids, accepted_started))
     }
 
     pub fn terminate(&self) {
         unsafe {
             windows_sys::Win32::System::JobObjects::TerminateJobObject(self.raw(), 1);
+            for process in &self.external {
+                windows_sys::Win32::System::Threading::TerminateProcess(*process as _, 1);
+            }
         }
     }
 
@@ -155,24 +173,56 @@ impl JobHandle {
                 size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
                 std::ptr::null_mut(),
             );
-            if ok == 0 { 0 } else { info.ActiveProcesses }
+            let external_active = self.external.iter().filter(|process| {
+                let mut code = 0;
+                windows_sys::Win32::System::Threading::GetExitCodeProcess(**process as _, &mut code) == 0
+                    || code == windows_sys::Win32::Foundation::STILL_ACTIVE as u32
+            }).count() as u32;
+            (if ok == 0 { 0 } else { info.ActiveProcesses }).saturating_add(external_active)
         }
     }
 
-    pub fn request_graceful(&self, pid: u32, pids: &[u32], runtime_id: &str, adopted: bool) {
+    pub fn request_graceful(&self, pid: u32, pids: &[u32], started: &[Option<i64>], runtime_id: &str, adopted: bool) {
         if adopted {
             // Adopted processes are not process-group leaders, so CTRL_BREAK never
             // reaches them; only window messages can ask them to close.
-            for pid in pids {
-                post_wm_close(*pid);
+            for (index, pid) in pids.iter().enumerate() {
+                with_verified_process(*pid, started.get(index).copied().flatten(), || post_wm_close(*pid));
             }
             return;
         }
-        if matches!(runtime_id, "autohotkey" | "autoit") {
-            post_wm_close(pid);
-        }
-        generate_ctrl_break(pid);
+        with_verified_process(pid, started.first().copied().flatten(), || {
+            if matches!(runtime_id, "autohotkey" | "autoit") { post_wm_close(pid); }
+            generate_ctrl_break(pid);
+        });
     }
+}
+
+#[cfg(windows)]
+fn with_verified_process(pid: u32, expected: Option<i64>, action: impl FnOnce()) {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Some(expected) = expected else { return };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() { return; }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let mut code = 0;
+        let valid = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0
+            && GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32
+            && same_process_identity(Some(expected), Some(((((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64) / 10_000) as i64 - 11_644_473_600_000));
+        // Retaining the validated handle prevents the PID from being recycled
+        // during the PID-based window or console request.
+        if valid { action(); }
+        CloseHandle(handle);
+    }
+}
+
+fn same_process_identity(expected: Option<i64>, actual: Option<i64>) -> bool {
+    expected.is_some() && expected == actual
 }
 
 #[cfg(windows)]
@@ -180,8 +230,33 @@ impl Drop for JobHandle {
     fn drop(&mut self) {
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.raw());
+            for process in &self.external {
+                windows_sys::Win32::Foundation::CloseHandle(*process as _);
+            }
         }
     }
+}
+
+#[cfg(windows)]
+fn open_external_process(pid: u32, expected: Option<i64>) -> Option<isize> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    let expected = expected?;
+    let mut handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SET_QUOTA, 0, pid) };
+    if handle.is_null() {
+        handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid) };
+    }
+    if handle.is_null() { return None; }
+    let mut creation: windows_sys::Win32::Foundation::FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    let ok = unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    let actual = ((((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64) / 10_000) as i64 - 11_644_473_600_000;
+    if ok == 0 || actual != expected {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); }
+        return None;
+    }
+    Some(handle as isize)
 }
 
 #[cfg(windows)]
@@ -287,6 +362,21 @@ fn resume_process(_pid: u32) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+pub(crate) fn process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() { return None; }
+        let mut buffer = vec![0u16; 32768];
+        let mut length = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) != 0;
+        CloseHandle(process);
+        ok.then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn process_command_line(pid: u32) -> Option<String> {
     use std::mem::size_of;
     use windows_sys::Wdk::System::Threading::{
@@ -365,6 +455,47 @@ pub(crate) fn snapshot_processes() -> Vec<(u32, u32, String)> {
     processes
 }
 
+/// Revalidate snapshot names against the executable path read through a live
+/// process handle; a PID reused after Toolhelp's snapshot must not be adopted
+/// using the old snapshot entry.
+#[cfg(windows)]
+fn adoption_snapshot() -> Vec<(u32, u32, String, String, Option<i64>)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let mut result = Vec::new();
+    // Use a conservative boundary taken before the snapshot. Processes created
+    // in the same millisecond are skipped because timestamps are stored in ms.
+    let snapshot_before = db::now_ms();
+    for (pid, parent, exe) in snapshot_processes() {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() { continue; }
+            let mut path = vec![0u16; 32768];
+            let mut length = path.len() as u32;
+            let mut creation = std::mem::zeroed();
+            let mut exit = std::mem::zeroed();
+            let mut kernel = std::mem::zeroed();
+            let mut user = std::mem::zeroed();
+            let valid = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length) != 0
+                && GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            CloseHandle(handle);
+            if !valid { continue; }
+            let current = String::from_utf16_lossy(&path[..length as usize]);
+            let name = current.rsplit(['\\', '/']).next().unwrap_or("");
+            if !name.eq_ignore_ascii_case(&exe) { continue; }
+            let created = ((((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64) / 10_000) as i64 - 11_644_473_600_000;
+            if !existed_before_snapshot(created, snapshot_before) { continue; }
+            let normalized = normalized_match(&exe);
+            result.push((pid, parent, exe, normalized, Some(created)));
+        }
+    }
+    result
+}
+
+fn existed_before_snapshot(created_ms: i64, snapshot_before_ms: i64) -> bool {
+    created_ms < snapshot_before_ms
+}
+
 #[cfg(not(windows))]
 pub(crate) fn snapshot_processes() -> Vec<(u32, u32, String)> {
     Vec::new()
@@ -440,47 +571,6 @@ fn run_processes_alive(pids: &[u32], started: &[Option<i64>]) -> bool {
     })
 }
 
-#[cfg(windows)]
-fn terminate_process_trees(roots: &[u32]) {
-    use std::collections::{HashMap, HashSet};
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-
-    if roots.is_empty() {
-        return;
-    }
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (pid, parent, _exe) in snapshot_processes() {
-        children.entry(parent).or_default().push(pid);
-    }
-    let mut targets = HashSet::new();
-    let mut stack = roots.to_vec();
-    while let Some(pid) = stack.pop() {
-        if !targets.insert(pid) {
-            continue;
-        }
-        if let Some(kids) = children.get(&pid) {
-            stack.extend(kids);
-        }
-    }
-    let current = std::process::id();
-    for pid in targets {
-        if pid == current {
-            continue;
-        }
-        unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !handle.is_null() {
-                TerminateProcess(handle, 1);
-                CloseHandle(handle);
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn terminate_process_trees(_roots: &[u32]) {}
-
 fn normalized_match(value: &str) -> String {
     let value = value.trim();
     let value = value.strip_prefix(r"\\?\").unwrap_or(value);
@@ -542,11 +632,11 @@ fn spawn_adopted_monitor(app: AppHandle, handle: RunHandle) {
 /// otherwise the script path is matched against process names and command lines.
 fn matching_pids(
     script: &Script,
-    processes: &[(u32, u32, String, String)],
-    command_lines: &mut HashMap<u32, String>,
+    processes: &[(u32, u32, String, String, Option<i64>)],
+    command_lines: &mut HashMap<(u32, Option<i64>), String>,
     managed_pids: &HashSet<u32>,
     current_pid: u32,
-) -> Vec<u32> {
+) -> Vec<(u32, Option<i64>)> {
     let pattern = script
         .process_match
         .as_deref()
@@ -558,7 +648,7 @@ fn matching_pids(
     }
 
     let mut pids = Vec::new();
-    for (pid, _parent, exe, normalized_exe) in processes {
+    for (pid, _parent, exe, normalized_exe, created) in processes {
         if *pid == current_pid || managed_pids.contains(pid) {
             continue;
         }
@@ -573,14 +663,19 @@ fn matching_pids(
             continue;
         }
         if normalized_exe.contains(&needle) {
-            pids.push(*pid);
+            pids.push((*pid, *created));
             continue;
         }
         let command_line = command_lines
-            .entry(*pid)
-            .or_insert_with(|| normalized_match(&process_command_line(*pid).unwrap_or_default()));
+            .entry((*pid, *created))
+            .or_insert_with(|| {
+                if !same_process_identity(*created, process_create_time_ms(*pid)) { return String::new(); }
+                let command = process_command_line(*pid).unwrap_or_default();
+                if !same_process_identity(*created, process_create_time_ms(*pid)) { return String::new(); }
+                normalized_match(&command)
+            });
         if command_line.contains(&needle) {
-            pids.push(*pid);
+            pids.push((*pid, *created));
         }
     }
     pids
@@ -589,13 +684,7 @@ fn matching_pids(
 #[cfg(windows)]
 fn attach_running(app: &AppHandle, script: &Script) -> Option<RunStateEvent> {
     let state = app.state::<AppState>();
-    let processes = snapshot_processes()
-        .into_iter()
-        .map(|(pid, parent, exe)| {
-            let normalized = normalized_match(&exe);
-            (pid, parent, exe, normalized)
-        })
-        .collect::<Vec<_>>();
+    let processes = adoption_snapshot();
     if processes.is_empty() {
         return None;
     }
@@ -619,8 +708,9 @@ fn attach_running(app: &AppHandle, script: &Script) -> Option<RunStateEvent> {
     if pids.is_empty() {
         return None;
     }
-    let guard = match JobHandle::attach_many(&pids) {
-        Ok(guard) => Arc::new(guard),
+    let (pids, pid_started): (Vec<_>, Vec<_>) = pids.into_iter().unzip();
+    let (guard, pids, pid_started) = match JobHandle::attach_many(&pids, &pid_started) {
+        Ok((guard, pids, started)) => (Arc::new(guard), pids, started),
         Err(error) => {
             logging::app_log("WARN", &format!("接管 {} 失败: {error}", script.name));
             return None;
@@ -646,10 +736,6 @@ fn attach_running(app: &AppHandle, script: &Script) -> Option<RunStateEvent> {
             return None;
         }
     }
-    let pid_started = pids
-        .iter()
-        .map(|pid| process_create_time_ms(*pid))
-        .collect::<Vec<_>>();
     let handle = RunHandle {
         run_id: run_id.clone(),
         script_id: script.id.clone(),
@@ -726,13 +812,7 @@ pub fn adopt_external(app: &AppHandle) -> Result<usize, String> {
             let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
             db::list_scripts(&conn)?
         };
-        let processes = snapshot_processes()
-            .into_iter()
-            .map(|(pid, parent, exe)| {
-                let normalized = normalized_match(&exe);
-                (pid, parent, exe, normalized)
-            })
-            .collect::<Vec<_>>();
+        let processes = adoption_snapshot();
         if processes.is_empty() {
             return Ok(0);
         }
@@ -754,7 +834,7 @@ pub fn adopt_external(app: &AppHandle) -> Result<usize, String> {
         };
 
         let current_pid = std::process::id();
-        let mut command_lines: HashMap<u32, String> = HashMap::new();
+        let mut command_lines: HashMap<(u32, Option<i64>), String> = HashMap::new();
         let mut adopted = 0usize;
         for script in scripts {
             if managed_scripts.contains(&script.id) {
@@ -777,8 +857,9 @@ pub fn adopt_external(app: &AppHandle) -> Result<usize, String> {
                 continue;
             }
 
-            let guard = match JobHandle::attach_many(&pids) {
-                Ok(guard) => Arc::new(guard),
+            let (pids, pid_started): (Vec<_>, Vec<_>) = pids.into_iter().unzip();
+            let (guard, pids, pid_started) = match JobHandle::attach_many(&pids, &pid_started) {
+                Ok((guard, pids, started)) => (Arc::new(guard), pids, started),
                 Err(error) => {
                     logging::app_log("WARN", &format!("接管 {} 失败: {error}", script.name));
                     continue;
@@ -806,10 +887,6 @@ pub fn adopt_external(app: &AppHandle) -> Result<usize, String> {
             }
 
             let stopped = Arc::new(AtomicBool::new(false));
-            let pid_started = pids
-                .iter()
-                .map(|pid| process_create_time_ms(*pid))
-                .collect::<Vec<_>>();
             let handle = RunHandle {
                 run_id: run_id.clone(),
                 script_id: script.id.clone(),
@@ -903,7 +980,7 @@ impl JobHandle {
         unsafe { if libc::kill(-self.pgid, 0) == 0 { 1 } else { 0 } }
     }
 
-    pub fn request_graceful(&self, _pid: u32, _pids: &[u32], _runtime_id: &str, _adopted: bool) {
+    pub fn request_graceful(&self, _pid: u32, _pids: &[u32], _started: &[Option<i64>], _runtime_id: &str, _adopted: bool) {
         unsafe {
             libc::kill(-self.pgid, libc::SIGTERM);
         }
@@ -1175,12 +1252,52 @@ fn flush_log_batch(app: &AppHandle, run_id: &str, script_id: &str, batch: &mut V
 }
 
 struct OutputSink {
-    log: Arc<AsyncMutex<BufWriter<tokio::fs::File>>>,
+    log: Arc<AsyncMutex<RunLog>>,
     app: AppHandle,
     run_id: String,
     script_id: String,
     ring: Arc<LogRing>,
     log_bytes: Arc<AtomicU64>,
+}
+
+// Keep a long-running script from writing indefinitely. The live ring remains
+// available after the file budget is exhausted.
+const RUN_LOG_LIMIT: u64 = 10 * 1024 * 1024;
+
+struct RunLog {
+    file: BufWriter<tokio::fs::File>,
+    written: u64,
+    reported_budget: bool,
+    reported_io: bool,
+    io_failed: bool,
+}
+
+async fn write_log_bytes<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(bytes).await?;
+    writer.flush().await
+}
+
+fn report_log_problem(app: &AppHandle, run_id: &str, log: &mut RunLog, detail: &str, io_error: bool) {
+    let reported = if io_error { &mut log.reported_io } else { &mut log.reported_budget };
+    if *reported { return; }
+    *reported = true;
+    let message = format!("运行 {run_id} 的日志未完整保存: {detail}");
+    logging::app_log("WARN", &message);
+    let _ = app.emit("app-notification", serde_json::json!({ "title": "日志写入", "message": message }));
+}
+
+/// Reserve the full attempted write even on an I/O error: write_all may have
+/// written a prefix before returning an error.
+fn reserve_log_write(written: &mut u64, total: &mut u64, size: u64, run_limit: u64, total_limit: u64) -> Result<(), &'static str> {
+    if written.saturating_add(size) > run_limit {
+        return Err("已达到单次运行日志大小上限");
+    }
+    if total_limit > 0 && total.saturating_add(size) > total_limit {
+        return Err("已达到日志总大小上限");
+    }
+    *written += size;
+    *total += size;
+    Ok(())
 }
 
 const OUTPUT_READ_CHUNK: usize = 8 * 1024;
@@ -1250,7 +1367,12 @@ where
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let _ = log.lock().await.flush().await;
+                let mut file = log.lock().await;
+                if let Err(error) = file.file.flush().await {
+                    file.io_failed = true;
+                    report_log_problem(&app, &run_id, &mut file, &error.to_string(), true);
+                }
+                drop(file);
                 if app.state::<AppState>().log_streaming.load(Ordering::Relaxed) {
                     flush_log_batch(&app, &run_id, &script_id, &mut batch);
                 } else {
@@ -1267,9 +1389,36 @@ where
                 let line = tail_string(&logging::decode_output(&bytes), MAX_LINE_CHARS);
                 let formatted = format!("[{stream}] {line}\n");
                 {
+                    let state = app.state::<AppState>();
+                    let mut budget = state.log_budget.lock().await;
                     let mut file = log.lock().await;
-                    if file.write_all(formatted.as_bytes()).await.is_ok() {
-                        log_bytes.fetch_add(formatted.len() as u64, Ordering::Relaxed);
+                    if file.io_failed {
+                        // Keep draining stdout/stderr without retrying a failed sink.
+                    } else if file.written.saturating_add(formatted.len() as u64) > RUN_LOG_LIMIT {
+                        report_log_problem(&app, &run_id, &mut file, "已达到单次运行日志大小上限", false);
+                    } else {
+                        // Flush before measuring so buffered data from every run
+                        // is included in the global file budget.
+                        let flush = file.file.flush().await;
+                        let limit = state.db.lock().ok().map(|conn| settings::get_i64(&conn, "log_max_total_mb", 200).max(0) as u64 * 1024 * 1024).unwrap_or(200 * 1024 * 1024);
+                        let entry = budget.get_or_insert_with(|| (logging::log_total_bytes(&state.data_dir), Instant::now()));
+                        if limit > 0 && entry.0.saturating_add(formatted.len() as u64) > limit && entry.1.elapsed() >= Duration::from_secs(1) {
+                            *entry = (logging::log_total_bytes(&state.data_dir), Instant::now());
+                        }
+                        if let Err(error) = flush {
+                            file.io_failed = true;
+                            report_log_problem(&app, &run_id, &mut file, &error.to_string(), true);
+                        } else if let Err(error) = reserve_log_write(&mut file.written, &mut entry.0, formatted.len() as u64, RUN_LOG_LIMIT, limit) {
+                            report_log_problem(&app, &run_id, &mut file, error, false);
+                        } else { match write_log_bytes(&mut file.file, formatted.as_bytes()).await {
+                            Ok(()) => {
+                                log_bytes.fetch_add(formatted.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                file.io_failed = true;
+                                report_log_problem(&app, &run_id, &mut file, &error.to_string(), true);
+                            }
+                        }}
                     }
                 }
                 if app.state::<AppState>().log_streaming.load(Ordering::Relaxed) {
@@ -1284,7 +1433,11 @@ where
             }
         }
     }
-    let _ = log.lock().await.flush().await;
+    let mut file = log.lock().await;
+    if let Err(error) = file.file.flush().await {
+        file.io_failed = true;
+        report_log_problem(&app, &run_id, &mut file, &error.to_string(), true);
+    }
 }
 
 fn finish_run(
@@ -1310,7 +1463,7 @@ fn finish_run(
     let state = app.state::<AppState>();
     {
         if let Ok(conn) = state.db.lock() {
-            let _ = db::finish_run(
+            if let Err(error) = db::finish_run(
                 &conn,
                 &run.run_id,
                 status,
@@ -1320,10 +1473,16 @@ fn finish_run(
                 Some(peak as i64),
                 Some(cpu as i64),
                 Some(run.log_bytes.load(Ordering::Relaxed) as i64),
-            );
+            ) {
+                logging::app_log("ERROR", &format!("保存运行结果失败: {error}"));
+            }
         }
     }
-    logging::auto_prune_logs(&state.db, &state.data_dir);
+    let prune_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = prune_app.state::<AppState>();
+        logging::auto_prune_logs(&state.db, &state.log_registration, &state.data_dir);
+    });
     if let Ok(mut runs) = state.runs.lock() {
         runs.remove(&run.run_id);
     }
@@ -1406,7 +1565,6 @@ fn spawn_timeout(app: AppHandle, handle: &RunHandle) {
         }
         handle.stopped.store(true, Ordering::SeqCst);
         handle.guard.terminate();
-        terminate_process_trees(&handle.pids);
         logging::app_log(
             "WARN",
             &format!("脚本 {} 达到运行超时 {} 秒", handle.script_id, timeout_sec),
@@ -1561,7 +1719,7 @@ fn stop_and_wait(app: &AppHandle, script_id: &str, reason: &str) {
 /// Stops every instance of the script before it is deleted. Graceful stop is
 /// tried first; whatever survives the wait is killed so deleting the script can
 /// never leave an orphan process that the UI no longer tracks.
-pub(crate) fn stop_for_delete(app: &AppHandle, script_id: &str) {
+pub(crate) fn delete_script(app: &AppHandle, script_id: &str) -> Result<(), String> {
     // Hold the script lock so a queue dispatch or start that is already in
     // flight finishes before the queue is drained and the processes are killed.
     let lock = script_lock(app, script_id);
@@ -1572,12 +1730,14 @@ pub(crate) fn stop_for_delete(app: &AppHandle, script_id: &str) {
     for handle in script_handles(app, script_id) {
         handle.stopped.store(true, Ordering::SeqCst);
         handle.guard.terminate();
-        terminate_process_trees(&handle.pids);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     while active_count(app, script_id) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
+    let state = app.state::<AppState>();
+    let mut conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+    db::delete_script(&mut conn, script_id)
 }
 
 fn take_queue(app: &AppHandle, script_id: Option<&str>) -> Vec<QueuedStart> {
@@ -1678,6 +1838,9 @@ fn dispatch_queue(app: &AppHandle, script_id: &str) {
         }
         sweep_dead_runs(app);
         let active = active_count(app, script_id);
+        let current = state.db.lock().map_err(|_| "数据库锁失败".to_string())
+            .and_then(|conn| db::get_script(&conn, script_id))
+            .and_then(|script| script.ok_or_else(|| "脚本不存在".to_string()));
         let item = {
             let Ok(mut queues) = state.queues.lock() else {
                 return;
@@ -1685,7 +1848,9 @@ fn dispatch_queue(app: &AppHandle, script_id: &str) {
             let ready = queues
                 .get(script_id)
                 .and_then(|queue| queue.front())
-                .is_some_and(|front| active < front.script.max_instances.max(1) as usize);
+                .is_some_and(|_| current.as_ref().map_or(true, |script| {
+                    !script.enabled || active < script.max_instances.max(1) as usize
+                }));
             if !ready {
                 if queues.get(script_id).is_some_and(|queue| queue.is_empty()) {
                     queues.remove(script_id);
@@ -1704,10 +1869,11 @@ fn dispatch_queue(app: &AppHandle, script_id: &str) {
         let Some(item) = item else {
             return;
         };
-        let result = preflight(app, &item.script).and_then(|_| {
+        let result = current.and_then(|script| {
+            preflight(app, &script)?;
             start_locked(
                 app,
-                item.script.clone(),
+                script,
                 item.options.clone(),
                 false,
                 Some(item.queued_id.clone()),
@@ -1748,6 +1914,9 @@ pub fn start(app: &AppHandle, script: Script) -> Result<RunStateEvent, String> {
         timeout_sec: script.timeout_sec,
         success_codes: script.success_codes.clone(),
         overlap_policy: script.instance_policy.clone(),
+        pending_due_at: None,
+        schedule_next: None,
+        manual_schedule: false,
     };
     start_with(app, script, options)
 }
@@ -1776,16 +1945,21 @@ fn start_inner(
     options: StartOptions,
     restart: bool,
 ) -> Result<RunStateEvent, String> {
-    preflight(app, &script)?;
     sweep_dead_runs(app);
     // The instance-count check, overlap policy and `runs.insert` must not
     // interleave with another start of the same script.
     let lock = script_lock(app, &script.id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let script = {
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        db::get_script(&conn, &script.id)?.ok_or_else(|| "脚本不存在".to_string())?
+    };
+    preflight(app, &script)?;
     start_locked(app, script, options, restart, None)
 }
 
-fn enqueue(app: &AppHandle, script: Script, options: StartOptions) -> RunStateEvent {
+fn enqueue(app: &AppHandle, script: Script, options: StartOptions) -> Result<RunStateEvent, String> {
     let queued_id = format!("queued-{}", Uuid::new_v4());
     let started_at = db::now_ms();
     let event = RunStateEvent {
@@ -1800,7 +1974,19 @@ fn enqueue(app: &AppHandle, script: Script, options: StartOptions) -> RunStateEv
         source_id: options.source_id.clone(),
     };
     let script_id = script.id.clone();
-    if let Ok(mut queues) = app.state::<AppState>().queues.lock() {
+    let state = app.state::<AppState>();
+    {
+        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        if matches!(options.source.as_str(), "schedule" | "loop")
+            && let Some(id) = options.source_id.as_deref()
+        {
+            let next = db::get_schedule(&conn, id)?
+                .ok_or_else(|| "计划不存在".to_string())?.next_run_at;
+            db::mark_schedule_started(&conn, id, &queued_id, started_at, next)?;
+        }
+    }
+    {
+        let mut queues = state.queues.lock().map_err(|_| "排队状态锁失败".to_string())?;
         queues
             .entry(script_id.clone())
             .or_default()
@@ -1816,7 +2002,7 @@ fn enqueue(app: &AppHandle, script: Script, options: StartOptions) -> RunStateEv
     // dispatching again keeps the entry from being stranded.
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || dispatch_queue(&app, &script_id));
-    event
+    Ok(event)
 }
 
 /// Caller holds the script lock.
@@ -1827,17 +2013,34 @@ fn start_locked(
     restart: bool,
     queued_id: Option<String>,
 ) -> Result<RunStateEvent, String> {
+    if let Some(queued) = queued_id.as_deref()
+        && matches!(options.source.as_str(), "schedule" | "loop")
+        && let Some(id) = options.source_id.as_deref()
+    {
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let valid = db::schedule_queue_claim_valid(&conn, id, queued, options.manual_schedule)?;
+        if !valid { return Err("计划已修改或禁用，排队请求已取消".into()); }
+    }
     if restart {
         stop_and_wait(app, &script.id, "replace");
     }
     // Adopt an instance still running from a previous session instead of
     // spawning a duplicate or refusing with "already running".
     if active_count(app, &script.id) == 0
+        && options.pending_due_at.is_none()
         && script.max_instances <= 1
         && let Some(event) = attach_running(app, &script)
     {
         if let Some(queued_id) = &queued_id {
             bind_queued(app, queued_id, &event.run_id);
+            if let Some(id) = options.source_id.as_deref()
+                && matches!(options.source.as_str(), "schedule" | "loop") {
+                let state = app.state::<AppState>();
+                let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+                let next = db::get_schedule(&conn, id)?.and_then(|schedule| schedule.next_run_at);
+                db::mark_schedule_started(&conn, id, &event.run_id, event.started_at, next)?;
+            }
         }
         return Ok(event);
     }
@@ -1852,7 +2055,7 @@ fn start_locked(
                 ));
             }
             "replace" => stop_and_wait(app, &script.id, "replace"),
-            "queue" => return Ok(enqueue(app, script, options)),
+            "queue" => return enqueue(app, script, options),
             "parallel" => {
                 return Err(format!(
                     "{} 已达到最大实例数 {}，请调整实例策略",
@@ -1886,6 +2089,7 @@ fn start_locked(
     let state = app.state::<AppState>();
     let run_id = Uuid::new_v4().to_string();
     let started_at = db::now_ms();
+    let registration = state.log_registration.lock().map_err(|_| "日志状态锁失败".to_string())?;
     let log_dir = state.data_dir.join("logs").join(&script.id);
     if let Err(error) = std::fs::create_dir_all(&log_dir) {
         guard.terminate();
@@ -1906,9 +2110,11 @@ fn start_locked(
     let log_file = tokio::fs::File::from_std(std_log_file);
 
     {
-        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
-        if let Err(error) = db::insert_run(
-            &conn,
+        let mut conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let result = (|| -> Result<(), String> {
+            let tx = conn.transaction().map_err(|e| format!("开启运行事务失败: {e}"))?;
+            db::insert_run(
+            &tx,
             &run_id,
             &script.id,
             Some(pid),
@@ -1917,13 +2123,34 @@ fn start_locked(
             &options.source,
             options.source_id.as_deref(),
             options.timeout_sec,
-        ) {
+            )?;
+            if let Some(due) = options.pending_due_at
+                && let Some(id) = options.source_id.as_deref() {
+                db::remove_pending_schedule(&tx, id, due)?;
+            }
+            if let Some(id) = options.source_id.as_deref()
+                && matches!(options.source.as_str(), "schedule" | "loop") {
+                if queued_id.is_none() {
+                    let next = match options.schedule_next {
+                        Some(next) => next,
+                        None => db::get_schedule(&tx, id)?.and_then(|schedule| schedule.next_run_at),
+                    };
+                    db::mark_schedule_started(&tx, id, &run_id, started_at, next)?;
+                } else if let Some(queued) = queued_id.as_deref() {
+                    db::rebind_schedule_run(&tx, queued, &run_id)?;
+                }
+            }
+            tx.commit().map_err(|e| format!("保存运行事务失败: {e}"))
+        })();
+        if let Err(error) = result {
             logging::app_log("ERROR", &format!("写入运行记录失败: {error}"));
             drop(conn);
             guard.terminate();
             return Err(error);
         }
     }
+
+    drop(registration);
 
     if let Some(queued_id) = &queued_id {
         bind_queued(app, queued_id, &run_id);
@@ -1934,7 +2161,7 @@ fn start_locked(
         guard.terminate();
         let _ = child.start_kill();
         if let Ok(conn) = state.db.lock() {
-            let _ = db::finish_run(
+            if let Err(finish_error) = db::finish_run(
                 &conn,
                 &run_id,
                 "failed",
@@ -1944,7 +2171,9 @@ fn start_locked(
                 None,
                 None,
                 None,
-            );
+            ) {
+                logging::app_log("ERROR", &format!("保存启动失败结果失败: {finish_error}"));
+            }
         }
         return Err(error);
     }
@@ -1984,6 +2213,12 @@ fn start_locked(
         })
     {
         guard.terminate();
+        let _ = child.start_kill();
+        if let Ok(conn) = state.db.lock() {
+            if let Err(finish_error) = db::finish_run(&conn, &run_id, "failed", None, Some(&error), None, None, None, None) {
+                logging::app_log("ERROR", &format!("保存启动失败结果失败: {finish_error}"));
+            }
+        }
         return Err(error);
     }
 
@@ -2008,10 +2243,13 @@ fn start_locked(
         source_id: options.source_id.clone(),
     });
 
-    let log = Arc::new(AsyncMutex::new(BufWriter::with_capacity(
-        64 * 1024,
-        log_file,
-    )));
+    let log = Arc::new(AsyncMutex::new(RunLog {
+        file: BufWriter::with_capacity(64 * 1024, log_file),
+        written: 0,
+        reported_budget: false,
+        reported_io: false,
+        io_failed: false,
+    }));
     let sink = || OutputSink {
         log: log.clone(),
         app: app.clone(),
@@ -2065,18 +2303,17 @@ fn stop_handle(app: &AppHandle, handle: &RunHandle, reason: &str, force: bool) {
     let force = force || handle.stop_mode == "force";
     if force {
         handle.guard.terminate();
-        terminate_process_trees(&handle.pids);
         return;
     }
     handle.guard.request_graceful(
         handle.pid,
         &handle.pids,
+        &handle.pid_started,
         &handle.runtime_id,
         handle.source == "adopted",
     );
     let app_for_timer = app.clone();
     let guard = handle.guard.clone();
-    let pids = handle.pids.clone();
     let run_id = handle.run_id.clone();
     let timeout = handle.stop_timeout_sec.max(1) as u64;
     tauri::async_runtime::spawn(async move {
@@ -2089,7 +2326,6 @@ fn stop_handle(app: &AppHandle, handle: &RunHandle, reason: &str, force: bool) {
             .unwrap_or(false);
         if still_running {
             guard.terminate();
-            terminate_process_trees(&pids);
         }
     });
 }
@@ -2205,10 +2441,75 @@ mod path_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{spawn_line_reader, success_code_allowed, validate_success_codes};
+    use super::{existed_before_snapshot, reserve_log_write, same_process_identity, spawn_line_reader, success_code_allowed, validate_success_codes, write_log_bytes};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn reused_pid_is_not_a_verified_target() {
+        assert!(!same_process_identity(Some(100), Some(200)));
+        assert!(!same_process_identity(Some(100), None));
+        assert!(!same_process_identity(None, None));
+        assert!(same_process_identity(Some(100), Some(100)));
+        // Even an identically named replacement cannot have existed in the
+        // snapshot when it was created at or after its conservative boundary.
+        assert!(!existed_before_snapshot(101, 100));
+        assert!(!existed_before_snapshot(100, 100));
+        assert!(existed_before_snapshot(99, 100));
+    }
+
+    #[tokio::test]
+    async fn log_sink_propagates_write_and_flush_errors() {
+        use std::{io, pin::Pin, task::{Context, Poll}};
+        use tokio::io::AsyncWrite;
+        struct Broken { flush: bool }
+        impl AsyncWrite for Broken {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+                if self.flush { Poll::Ready(Ok(bytes.len())) } else { Poll::Ready(Err(io::Error::other("write failed"))) }
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::other("flush failed")))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+        }
+        assert_eq!(write_log_bytes(&mut Broken { flush: false }, b"output").await.unwrap_err().to_string(), "write failed");
+        assert_eq!(write_log_bytes(&mut Broken { flush: true }, b"output").await.unwrap_err().to_string(), "flush failed");
+    }
+
+    #[test]
+    fn shared_budget_reserves_attempted_writes_including_failures() {
+        let mut total = 4;
+        let mut first = 0;
+        let mut second = 0;
+        assert!(reserve_log_write(&mut first, &mut total, 3, 10, 10).is_ok());
+        // Even if the first write partially fails, the reservation is retained.
+        assert!(reserve_log_write(&mut second, &mut total, 4, 10, 10).is_err());
+        assert_eq!((first, second, total), (3, 0, 7));
+        assert!(reserve_log_write(&mut second, &mut total, 3, 10, 10).is_ok());
+        assert_eq!(total, 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_runs_share_a_bounded_budget() {
+        let total = std::sync::Arc::new(tokio::sync::Mutex::new(0u64));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let total = total.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut written = 0;
+                for _ in 0..100 {
+                    let mut total = total.lock().await;
+                    let _ = reserve_log_write(&mut written, &mut total, 3, 1000, 300);
+                }
+                written
+            }));
+        }
+        let mut sum = 0;
+        for task in tasks { sum += task.await.unwrap(); }
+        assert_eq!(sum, 300);
+        assert_eq!(*total.lock().await, 300);
+    }
 
     #[tokio::test]
     async fn keeps_partial_lines_across_reads() {

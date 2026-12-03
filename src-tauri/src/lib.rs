@@ -271,9 +271,8 @@ fn create_new_script(
 }
 
 #[tauri::command]
-fn update_script(
+async fn update_script(
     app: AppHandle,
-    state: State<AppState>,
     id: String,
     edit: ScriptEdit,
 ) -> Result<Script, String> {
@@ -281,10 +280,15 @@ fn update_script(
         return Err("脚本名称不能为空".to_string());
     }
     runner::validate_success_codes(&edit.success_codes)?;
-    let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
-    db::update_script(&conn, &id, &edit)?;
-    let script = db::get_script(&conn, &id)?.ok_or_else(|| "脚本不存在".to_string())?;
-    drop(conn);
+    let task_app = app.clone();
+    let script = tauri::async_runtime::spawn_blocking(move || {
+        let lock = runner::script_lock(&task_app, &id);
+        let _guard = lock.lock().map_err(|_| "脚本状态锁失败".to_string())?;
+        let state = task_app.state::<AppState>();
+        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        db::update_script(&conn, &id, &edit)?;
+        db::get_script(&conn, &id)?.ok_or_else(|| "脚本不存在".to_string())
+    }).await.map_err(|e| format!("更新脚本失败: {e}"))??;
     emit_changed(&app);
     Ok(script)
 }
@@ -332,13 +336,9 @@ async fn delete_script(
     // process keeps going with no UI entry left to stop it.
     let stop_app = app.clone();
     let stop_id = id.clone();
-    tauri::async_runtime::spawn_blocking(move || runner::stop_for_delete(&stop_app, &stop_id))
+    tauri::async_runtime::spawn_blocking(move || runner::delete_script(&stop_app, &stop_id))
         .await
-        .map_err(|e| format!("停止脚本失败: {e}"))?;
-    {
-        let mut conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
-        db::delete_script(&mut conn, &id)?;
-    }
+        .map_err(|e| format!("停止脚本失败: {e}"))??;
     if delete_file {
         let path = PathBuf::from(path);
         if path.exists() {
@@ -485,6 +485,79 @@ fn open_log_file(state: State<AppState>, run_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn reveal_log_file(state: State<'_, AppState>, run_id: String) -> Result<(), String> {
+    let path = {
+        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        db::get_run_log_path(&conn, &run_id)?
+    }
+    .filter(|value| !value.is_empty())
+    .ok_or_else(|| "该运行没有日志文件".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = std::path::Path::new(&path);
+        if !path.is_file() { return Err("日志文件不存在".to_string()); }
+        #[cfg(windows)]
+        { reveal_file_windows(path) }
+        #[cfg(not(windows))]
+        {
+            let parent = path.parent().ok_or_else(|| "日志文件不存在".to_string())?;
+            spawn_opener("xdg-open", &parent.to_string_lossy())
+        }
+    }).await.map_err(|e| format!("定位日志任务失败: {e}"))?
+}
+
+#[cfg(windows)]
+fn reveal_file_windows(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ILClone, ILFindLastID, ILFree, ILRemoveLastID, SHOpenFolderAndSelectItems,
+        SHParseDisplayName,
+    };
+
+    let path = path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    // This runs on the blocking pool. Keep the COM apartment and both item
+    // lists alive until Explorer has handled the selection request.
+    let status = unsafe {
+        let initialized = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        if initialized < 0 {
+            return Err(format!("初始化资源管理器失败: 0x{:08X}", initialized as u32));
+        }
+
+        let mut file = null_mut();
+        let parsed = SHParseDisplayName(path.as_ptr(), null_mut(), &mut file, 0, null_mut());
+        let status = if parsed < 0 {
+            parsed
+        } else {
+            // Pass the absolute parent item and the file's ID relative to it.
+            let child = ILFindLastID(file).cast_const();
+            let folder = ILClone(file);
+            let status = if folder.is_null() {
+                windows_sys::Win32::Foundation::E_OUTOFMEMORY
+            } else {
+                let status = if ILRemoveLastID(folder) != 0 {
+                    SHOpenFolderAndSelectItems(folder, 1, &child, 0)
+                } else {
+                    windows_sys::Win32::Foundation::E_INVALIDARG
+                };
+                ILFree(folder);
+                status
+            };
+            CoTaskMemFree(file.cast());
+            status
+        };
+        CoUninitialize();
+        status
+    };
+    if status < 0 {
+        return Err(format!("定位日志文件失败: 0x{:08X}", status as u32));
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn open_script_in_editor(state: State<AppState>, id: String) -> Result<(), String> {
     let path = {
         let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
@@ -595,9 +668,8 @@ fn create_schedule(
 }
 
 #[tauri::command]
-fn update_schedule(
+async fn update_schedule(
     app: AppHandle,
-    state: State<AppState>,
     id: String,
     edit: ScheduleEdit,
 ) -> Result<Schedule, String> {
@@ -606,36 +678,63 @@ fn update_schedule(
     }
     runner::validate_success_codes(&edit.success_codes)?;
     let next = schedule_next_for_edit(&edit)?;
-    {
+    let task_app = app.clone();
+    let schedule = tauri::async_runtime::spawn_blocking(move || {
+        let state = task_app.state::<AppState>();
+        let lock = scheduler::schedule_lock(&task_app, &id);
+        let _guard = lock.lock().map_err(|_| "计划状态锁失败".to_string())?;
+        let old_script_id = {
+            let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+            db::get_schedule(&conn, &id)?.ok_or_else(|| "计划不存在".to_string())?.script_id
+        };
+        let script_lock = runner::script_lock(&task_app, &old_script_id);
+        let _script_guard = script_lock.lock().map_err(|_| "脚本状态锁失败".to_string())?;
         let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
         if db::get_script(&conn, &edit.script_id)?.is_none() {
             return Err("计划关联的脚本不存在".to_string());
         }
         db::update_schedule(&conn, &id, &edit, next)?;
-    }
+        db::get_schedule(&conn, &id)?.ok_or_else(|| "计划不存在".to_string())
+    }).await.map_err(|e| format!("更新计划失败: {e}"))??;
     scheduler::wake(&app);
     let _ = app.emit("schedules-changed", ());
-    let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
-    db::get_schedule(&conn, &id)?.ok_or_else(|| "计划不存在".to_string())
+    Ok(schedule)
 }
 
 #[tauri::command]
-fn delete_schedule(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
-    db::delete_schedule(&conn, &id)?;
-    drop(conn);
+async fn delete_schedule(app: AppHandle, id: String) -> Result<(), String> {
+    let task_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = task_app.state::<AppState>();
+        let lock = scheduler::schedule_lock(&task_app, &id);
+        let _guard = lock.lock().map_err(|_| "计划状态锁失败".to_string())?;
+        let old_script_id = {
+            let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+            db::get_schedule(&conn, &id)?.ok_or_else(|| "计划不存在".to_string())?.script_id
+        };
+        let script_lock = runner::script_lock(&task_app, &old_script_id);
+        let _script_guard = script_lock.lock().map_err(|_| "脚本状态锁失败".to_string())?;
+        let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
+        db::delete_schedule(&conn, &id)
+    }).await.map_err(|e| format!("删除计划失败: {e}"))??;
     scheduler::wake(&app);
     let _ = app.emit("schedules-changed", ());
     Ok(())
 }
 
 #[tauri::command]
-fn run_schedule_now(app: AppHandle, state: State<AppState>, id: String) -> Result<String, String> {
+async fn run_schedule_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
     let schedule = {
         let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
         db::get_schedule(&conn, &id)?.ok_or_else(|| "计划不存在".to_string())?
     };
-    scheduler::run_now(&app, &schedule)
+    tauri::async_runtime::spawn_blocking(move || scheduler::run_now(&app, &schedule))
+        .await
+        .map_err(|e| format!("启动任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -753,9 +852,10 @@ fn delete_trigger(app: AppHandle, state: State<AppState>, id: String) -> Result<
 }
 
 #[tauri::command]
-fn trigger_now(app: AppHandle, state: State<AppState>, id: String) -> Result<String, String> {
-    let _ = state;
-    triggers::fire_manual(&app, &id)
+async fn trigger_now(app: AppHandle, id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || triggers::fire_manual(&app, &id))
+        .await
+        .map_err(|e| format!("启动任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -799,7 +899,11 @@ fn update_settings(
         let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
         settings::update(&conn, &values)?;
     }
-    logging::auto_prune_logs(&state.db, &state.data_dir);
+    let prune_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = prune_app.state::<AppState>();
+        logging::auto_prune_logs(&state.db, &state.log_registration, &state.data_dir);
+    });
     let autostart_enabled = {
         let conn = state.db.lock().map_err(|_| "数据库锁失败".to_string())?;
         settings::get_bool(&conn, "start_with_windows", false)
@@ -881,10 +985,14 @@ pub fn run() {
             logging::init_app_log(&data_dir);
             let conn = db::open(&data_dir)
                 .map_err(|e| Box::<dyn std::error::Error>::from(std::io::Error::other(e)))?;
-            let _ = logging::prune_logs(&conn, &data_dir);
             let autostart_enabled = settings::get_bool(&conn, "start_with_windows", false);
             let open_panel = settings::get_bool(&conn, "open_panel_on_start", false);
             app.manage(AppState::new(conn, data_dir));
+            let prune_app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = prune_app.state::<AppState>();
+                logging::auto_prune_logs(&state.db, &state.log_registration, &state.data_dir);
+            });
             let _ = autostart::apply(autostart_enabled);
             windows::setup_tray(app)?;
             scheduler::start(app.handle());
@@ -929,6 +1037,7 @@ pub fn run() {
             set_log_streaming,
             get_run_log,
             open_log_file,
+            reveal_log_file,
             open_script_in_editor,
             list_runs,
             clear_runs,
