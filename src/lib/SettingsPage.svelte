@@ -7,6 +7,7 @@
   import type { PageAction } from "./uiActions";
   import Icon from "./Icon.svelte";
   import Hint from "./Hint.svelte";
+  import GithubProjectLink from "./GithubProjectLink.svelte";
   import { i18n, setLocale, t } from "./i18n.svelte";
   import type { Settings, UpdateInfo, UpdateProgress } from "./types";
 
@@ -219,9 +220,12 @@
             <div class="about-name">LSM <span class="version-badge">v{appVersion || updateInfo?.current_version || "—"}</span></div>
             <div class="muted tiny">{t("更新来自 GitHub Releases（Jaspersol/lite-script-manager）")}</div>
           </div>
-          <button class="btn btn-sm" disabled={checking || installing} onclick={checkUpdate}>
-            <Icon name="refresh" size={14} /> {checking ? t("检查中…") : t("检查更新")}
-          </button>
+          <div class="about-actions">
+            <button class="btn btn-sm" disabled={checking || installing} onclick={checkUpdate}>
+              <Icon name="refresh" size={14} /> {checking ? t("检查中…") : t("检查更新")}
+            </button>
+            <GithubProjectLink {notify} />
+          </div>
         </div>
         <label class="setting-check">
           <input type="checkbox" checked={bool("auto_check_update")} onchange={(event) => setBool("auto_check_update", event.currentTarget.checked)} /> <span class="check-text">{t("启动时自动检查更新（每 6 小时最多一次）")}
@@ -279,6 +283,7 @@
   .field { margin-bottom: 13px; }
   .textarea { min-height: 82px; font-size: 11.5px; }
   .about-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .about-actions { display: flex; align-items: center; gap: 6px; }
   .about-name { font-size: 13px; color: #3c434d; font-weight: 550; display: flex; align-items: center; gap: 7px; }
   .version-badge { border: 1px solid var(--line-soft); background: #f8f9fb; border-radius: 999px; padding: 1px 8px; font-size: 11px; color: #6b7380; font-weight: 500; }
   .update-box { border: 1px solid var(--line-soft); background: #f8f9fb; border-radius: 11px; padding: 11px 12px; font-size: 11.5px; color: #5d6572; line-height: 1.6; }

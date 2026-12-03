@@ -479,34 +479,48 @@ mod tests {
     }
 
     #[test]
-    fn fall_back_never_returns_a_past_occurrence() {
-        // 2026-11-01 in New York: 01:30 happens at 05:30Z (EDT) and again at
-        // 06:30Z (EST). From 06:15Z the next run must be the second one.
-        let after = utc("2026-11-01T06:15:00Z");
-        let next = next_cron_after("30 1 * * *", "America/New_York", after).unwrap();
-        assert_eq!(next, utc("2026-11-01T06:30:00Z"));
-        assert!(next > after);
-    }
-
-    #[test]
-    fn fall_back_finds_repeated_occurrence_in_actual_time_order() {
-        assert_eq!(
-            next_cron_after(
+    fn fall_back_returns_the_next_occurrence_in_actual_time_order() {
+        // On 2026-11-01 in New York, 01:30 occurs at both 05:30Z and 06:30Z.
+        let cases = [
+            (
                 "30 1 * * *",
-                "America/New_York",
-                utc("2026-11-01T05:30:00Z")
-            )
-            .unwrap(),
-            utc("2026-11-01T06:30:00Z")
-        );
-        assert_eq!(
-            next_cron_after("* 1 * * *", "America/New_York", utc("2026-11-01T05:30:00Z")).unwrap(),
-            utc("2026-11-01T05:31:00Z")
-        );
-        assert_eq!(
-            next_cron_after("* 1 * * *", "America/New_York", utc("2026-11-01T05:59:00Z")).unwrap(),
-            utc("2026-11-01T06:00:00Z")
-        );
+                "2026-11-01T05:29:59Z",
+                "2026-11-01T05:30:00Z",
+            ),
+            (
+                "30 1 * * *",
+                "2026-11-01T05:30:00Z",
+                "2026-11-01T06:30:00Z",
+            ),
+            (
+                "30 1 * * *",
+                "2026-11-01T06:15:00Z",
+                "2026-11-01T06:30:00Z",
+            ),
+            (
+                "30 1 * * *",
+                "2026-11-01T06:30:00Z",
+                "2026-11-02T06:30:00Z",
+            ),
+            (
+                "* 1 * * *",
+                "2026-11-01T05:30:00Z",
+                "2026-11-01T05:31:00Z",
+            ),
+            (
+                "* 1 * * *",
+                "2026-11-01T05:59:00Z",
+                "2026-11-01T06:00:00Z",
+            ),
+        ];
+
+        for (expression, after, expected) in cases {
+            assert_eq!(
+                next_cron_after(expression, "America/New_York", utc(after)),
+                Ok(utc(expected)),
+                "expression {expression} after {after}"
+            );
+        }
     }
 
     #[test]
@@ -527,27 +541,10 @@ mod tests {
     }
 
     #[test]
-    fn fall_back_picks_the_first_occurrence_when_it_is_still_ahead() {
-        let after = utc("2026-11-01T05:29:59Z");
-        let next = next_cron_after("30 1 * * *", "America/New_York", after).unwrap();
-        assert_eq!(next, utc("2026-11-01T05:30:00Z"));
-        assert!(next > after);
-    }
-
-    #[test]
-    fn fall_back_advances_past_both_occurrences() {
-        let after = utc("2026-11-01T06:30:00Z");
-        let next = next_cron_after("30 1 * * *", "America/New_York", after).unwrap();
-        assert_eq!(next, utc("2026-11-02T06:30:00Z"));
-        assert!(next > after);
-    }
-
-    #[test]
     fn spring_forward_gap_moves_to_the_next_real_occurrence() {
         // 2026-03-08 02:30 does not exist in New York.
         let after = utc("2026-03-08T00:00:00Z");
         let next = next_cron_after("30 2 * * *", "America/New_York", after).unwrap();
         assert_eq!(next, utc("2026-03-09T06:30:00Z"));
-        assert!(next > after);
     }
 }

@@ -3,6 +3,7 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { getVersion } from "@tauri-apps/api/app";
   import { api, friendlyError } from "./lib/api";
+  import GithubProjectLink from "./lib/GithubProjectLink.svelte";
   import { i18n, t } from "./lib/i18n.svelte";
   import { applyRunState, isActiveStatus, isBusyStatus, isValidSuccessCodes, scriptName, statusLabel } from "./lib/format";
   import { createListenerGroup } from "./lib/listeners";
@@ -428,6 +429,7 @@
       </div>
       <div class="topbar-actions">
         {#if activeTab === "scripts"}
+          <GithubProjectLink notify={showToast} />
           <button class="btn btn-ghost" onclick={openAddPath}><Icon name="folder" size={15} /> {t("从路径添加")}</button>
           <button class="btn btn-primary" onclick={() => { showAdd = true; addMode = "new"; }}><Icon name="plus" size={15} /> {t("新建脚本")}</button>
         {:else if activeTab === "runtimes"}
@@ -735,7 +737,7 @@
   }
   .topbar h1 { margin: 0; font-size: 20px; letter-spacing: -.25px; font-weight: 600; color: #2b3037; }
   .topbar p { margin: 6px 0 0; color: #858c98; font-size: 12.5px; line-height: 1.5; }
-  .topbar-actions { display: flex; gap: 8px; padding-top: 2px; }
+  .topbar-actions { display: flex; align-items: center; gap: 8px; padding-top: 2px; }
   .content {
     flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain;
     padding: 4px 32px 32px; animation: page-in var(--dur-2) var(--ease) both;

@@ -6,7 +6,6 @@ import { history } from "./en/history";
 import { schedules } from "./en/schedules";
 import { triggers } from "./en/triggers";
 import { settings } from "./en/settings";
-import { hint } from "./en/hint";
 
 /** Chinese source string -> English text. Placeholders use `{name}`. */
 export const en: Record<string, string> = {
@@ -18,5 +17,4 @@ export const en: Record<string, string> = {
   ...schedules,
   ...triggers,
   ...settings,
-  ...hint,
 };
